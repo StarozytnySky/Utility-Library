@@ -18,6 +18,7 @@ public final class DisplayMenusSettingsHandler {
     private final String directory;
     private final Consumer<String> resourceInstaller;
     private final MenuRegistry<DisplayMenuDefinition> registry = new MenuRegistry<>();
+    private final DisplaySchemaRegistry schema = new DisplaySchemaRegistry();
 
     /**
      * Creates an owner-scoped configuration handler on the UI thread.
@@ -48,7 +49,7 @@ public final class DisplayMenusSettingsHandler {
             String resource = directory + "/" + id + ".yml";
             File file = new File(dataFolder, resource);
             if (!file.isFile()) resourceInstaller.accept(resource);
-            DisplayMenuDefinition definition = DisplayMenuYaml.load(id, file);
+            DisplayMenuDefinition definition = DisplayMenuYaml.load(id, file, schema);
             validator.accept(definition);
             next.put(id, definition);
         }
@@ -74,8 +75,18 @@ public final class DisplayMenusSettingsHandler {
      */
     public Optional<DisplayMenuDefinition> getTemplate(String id) { return registry.find(id); }
 
+    /**
+     * Retrieves a stateless holder for a compiled menu definition.
+     * @param id menu identifier
+     * @return holder for the current configuration generation, if present
+     */
+    public Optional<DisplayMenuHolder> getHolder(String id) { return getTemplate(id).map(DisplayMenuHolder::new); }
+
     /** @return current immutable catalog */
     public Map<String, DisplayMenuDefinition> getTemplates() { return registry.snapshot(); }
+
+    /** @return owner-scoped extension registry for registration before preparing a generation */
+    public DisplaySchemaRegistry schema() { return schema; }
 
     /** Releases the active catalog during shutdown. */
     public void clear() { registry.clear(); }

@@ -26,7 +26,7 @@ public record DisplayAreaState(List<DisplayEntry> rows, String view, int positio
      * @return filtered rows and clamped page
      */
     public Window window(Player viewer, DisplayMenuDefinition.Area area) {
-        if (!DisplayFrame.allowed(viewer, area.permission())) return new Window(List.of(), PageWindow.of(0, 1, 0), view);
+        if (!DisplayFrame.allowedAll(viewer, area.permissions())) return new Window(List.of(), PageWindow.of(0, 1, 0), view);
         List<DisplayEntry> visible = area.data().apply(rows.stream().filter(row -> row.allowed(viewer)).toList(), view);
         return new Window(visible, area.grid().window(visible.size(), position), view);
     }

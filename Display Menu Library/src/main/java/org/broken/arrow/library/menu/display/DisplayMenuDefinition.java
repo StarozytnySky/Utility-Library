@@ -25,6 +25,12 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
                                     Input input, List<Node> components, Grid grid, int maxEntities,
                                     DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector,
                                     List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey, Data data, Map<String, Area> areas, MenuVariables variables, MenuRefreshPolicy refreshPolicy, String asyncProvider, MenuEventBindings events, Map<String, DisplayTextBinding> bindings) {
+    /** Runtime-owned asynchronous snapshot state, exposed to bindings as var_async_state. */
+    public static final String ASYNC_STATE = "async_state";
+
+    /** State of a worker-backed view; failed refreshes retain the last successful snapshot. */
+    public enum AsyncState { READY, LOADING, FAILED }
+
     /**
      * Validates the definition and its worst-case visible entity budget.
      * @param id menu identifier
@@ -45,7 +51,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param areas optional independently virtualized provider-backed grids
      * @param variables initial view-local scalar declarations
      * @param refreshPolicy automatic provider refresh policy
-     * @param asyncProvider optional worker-backed refresh provider for explicit snapshot views
+     * @param asyncProvider optional worker-backed initial-load and refresh provider for explicit snapshot views
      * @param events trusted view event bindings
      * @param bindings registered plain-text providers
      */
@@ -62,6 +68,15 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         Objects.requireNonNull(variables);
         Objects.requireNonNull(refreshPolicy);
         Objects.requireNonNull(asyncProvider);
+        if (!asyncProvider.isEmpty()) {
+            Map<String, Object> initial = new LinkedHashMap<>(variables.values());
+            Object state = initial.putIfAbsent(ASYNC_STATE, AsyncState.READY.name());
+            if (state != null && (!(state instanceof String name) || !List.of("READY", "LOADING", "FAILED").contains(name)))
+                throw new IllegalArgumentException("Invalid runtime-owned async state");
+            variables = new MenuVariables(initial);
+        } else if (variables.values().containsKey(ASYNC_STATE)) {
+            throw new IllegalArgumentException("Async state requires an async provider");
+        }
         Objects.requireNonNull(events);
         bindings = Map.copyOf(bindings);
         if (bindings.size() > 32 || bindings.keySet().stream().anyMatch(key -> !key.matches("[a-z0-9_]{1,48}")))
@@ -119,6 +134,17 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     }
 
     /**
+     * Creates the same compiled template with the requested initial worker state.
+     * @param state initial state of the async snapshot
+     * @return definition for a single opening attempt
+     */
+    DisplayMenuDefinition withAsyncState(AsyncState state) {
+        return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
+                camera, logOpenResult, requireClientDetector, fallback, hud, backActionKey, data, areas,
+                variables.set(ASYNC_STATE, state.name()), refreshPolicy, asyncProvider, events, bindings);
+    }
+
+    /**
      * Validates every declared variable operation during definition compilation.
      * @param nodes compiled nodes
      * @param variables fixed variable schema
@@ -133,6 +159,8 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param variables fixed variable schema
      */
     private static void validateVariableAction(Action action, MenuVariables variables) {
+        if ((action.type() == ActionType.SET_VARIABLE || action.type() == ActionType.TOGGLE_VARIABLE) && ASYNC_STATE.equals(action.key()))
+            throw new IllegalArgumentException("Async state is runtime-owned");
         if (action.type() == ActionType.SET_VARIABLE) variables.setLiteral(action.key(), action.value());
         if (action.type() == ActionType.TOGGLE_VARIABLE) {
             if (!action.value().isEmpty()) throw new IllegalArgumentException("TOGGLE_VARIABLE does not accept a value");
@@ -179,18 +207,19 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     }
 
     /** Independent provider-backed data viewport with its own filter and page state. */
-    public record Area(Grid grid, Data data, String permission, MenuRefreshPolicy refreshPolicy) {
+    public record Area(Grid grid, Data data, List<String> permissions, MenuRefreshPolicy refreshPolicy) {
         /**
          * Requires an explicitly registered provider and valid viewport.
          * @param grid compiled grid
          * @param data independent provider and named views
-         * @param permission optional area access permission
+         * @param permissions required explicit and ancestor area permissions
          * @param refreshPolicy independent update policy, or null to inherit the menu policy
          */
         public Area {
             Objects.requireNonNull(grid);
             Objects.requireNonNull(data);
-            Objects.requireNonNull(permission);
+            permissions = List.copyOf(permissions);
+            if (permissions.size() > 18 || permissions.stream().anyMatch(String::isBlank)) throw new IllegalArgumentException("Invalid viewport permission chain");
             if (data.provider().isEmpty()) throw new IllegalArgumentException("Data area requires a provider");
         }
     }

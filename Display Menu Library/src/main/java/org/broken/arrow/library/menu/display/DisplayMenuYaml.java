@@ -42,10 +42,23 @@ public final class DisplayMenuYaml {
      * @throws IllegalArgumentException if the schema is invalid
      */
     public static DisplayMenuDefinition load(String id, File file) throws IOException, InvalidConfigurationException {
+        return load(id, file, new DisplaySchemaRegistry());
+    }
+
+    /**
+     * Loads a menu using the owner's registered load-time schema extensions.
+     * @param id menu identifier
+     * @param file YAML file
+     * @param schema owner-scoped extension registry
+     * @return compiled definition
+     * @throws IOException if the file cannot be read
+     * @throws InvalidConfigurationException if YAML syntax is invalid
+     */
+    public static DisplayMenuDefinition load(String id, File file, DisplaySchemaRegistry schema) throws IOException, InvalidConfigurationException {
         if (file.length() > 1024 * 1024) throw new IllegalArgumentException("Display menu exceeds the YAML file size limit");
         YamlConfiguration yaml = new YamlConfiguration();
         yaml.load(file);
-        return compile(id, yaml);
+        return compile(id, yaml, schema);
     }
 
     /**
@@ -55,8 +68,20 @@ public final class DisplayMenuYaml {
      * @return compiled definition
      */
     public static DisplayMenuDefinition compile(String id, ConfigurationSection root) {
+        return compile(id, root, new DisplaySchemaRegistry());
+    }
+
+    /**
+     * Compiles the built-in schema and trusted owner-registered extensions into immutable nodes.
+     * @param id menu identifier
+     * @param root source configuration
+     * @param schema owner-scoped extension registry
+     * @return validated compiled definition
+     */
+    public static DisplayMenuDefinition compile(String id, ConfigurationSection root, DisplaySchemaRegistry schema) {
+        java.util.Objects.requireNonNull(schema);
         keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas", "Variables", "Update", "Async_Provider", "Events", "Bindings");
-        root = expandTemplates(root);
+        root = expandTemplates(root, schema);
         ConfigurationSection c = section(root, "Canvas");
         keys(c, "Width", "Height", "World_Width", "World_Height", "Distance", "Layer_Step", "View_Range", "Block_Light", "Sky_Light");
         Canvas canvas = new Canvas(integer(c, "Width", 1000), integer(c, "Height", 700),
@@ -67,8 +92,14 @@ public final class DisplayMenuYaml {
         Input input = new Input(enumeration(i, "Select", Select.class, Select.LEFT_CLICK),
                 enumeration(i, "Close", Close.class, Close.SWAP_HAND), integer(i, "Click_Cooldown", 4),
                 number(i, "Max_Movement", .35), bool(i, "Close_On_Damage", true), enumeration(i, "Scroll_Mode", ScrollMode.class, ScrollMode.PAGE));
-        List<Node> nodes = tree(section(root, "Components")).compile(canvas.logicalWidth(), canvas.logicalHeight());
-        Grid grid = root.contains("Grid") ? grid(section(root, "Grid")) : null;
+        var compiled = tree(section(root, "Components")).compileLayout(canvas.logicalWidth(), canvas.logicalHeight());
+        List<Node> nodes = compiled.nodes();
+        Map<String, DisplayComponentTree.Viewport> slots = new LinkedHashMap<>(compiled.viewports());
+        var mainSlot = slots.remove("main");
+        String permission = string(root, "Permission", "");
+        if (mainSlot != null && (!root.contains("Grid") || mainSlot.permissions().stream().anyMatch(required -> !required.equals(permission))))
+            throw invalid(root, "Grid", "main viewport requires a Grid and may only inherit the root menu permission");
+        Grid grid = root.contains("Grid") ? grid(section(root, "Grid"), mainSlot) : null;
         Map<String, Area> areas = new LinkedHashMap<>();
         if (root.contains("Data_Areas")) {
             ConfigurationSection definitions = section(root, "Data_Areas");
@@ -76,9 +107,14 @@ public final class DisplayMenuYaml {
             for (String key : definitions.getKeys(false)) {
                 ConfigurationSection area = section(definitions, key);
                 keys(area, "Grid", "Data", "Permission", "Update");
-                areas.put(key, new Area(grid(section(area, "Grid")), data(area), string(area, "Permission", ""), area.contains("Update") ? refreshPolicy(area) : null));
+                var slot = slots.remove(key);
+                List<String> permissions = new ArrayList<>(slot == null ? List.of() : slot.permissions());
+                String own = string(area, "Permission", "");
+                if (!own.isEmpty() && !permissions.contains(own)) permissions.add(own);
+                areas.put(key, new Area(grid(section(area, "Grid"), slot), data(area), permissions, area.contains("Update") ? refreshPolicy(area) : null));
             }
         }
+        if (!slots.isEmpty()) throw invalid(root, "Components", "undefined viewport data areas: " + slots.keySet());
         DisplayCameraDefinition camera = camera(root);
         boolean logOpenResult = false;
         if (root.contains("Debug")) {
@@ -127,7 +163,10 @@ public final class DisplayMenuYaml {
         if (!root.contains("Variables")) return MenuVariables.empty();
         ConfigurationSection section = section(root, "Variables");
         Map<String, Object> values = new LinkedHashMap<>();
-        for (String key : section.getKeys(false)) values.put(key, MenuData.scalar(section.get(key)));
+        for (String key : section.getKeys(false)) {
+            if (DisplayMenuDefinition.ASYNC_STATE.equals(key)) throw invalid(section, key, "runtime-owned variable");
+            values.put(key, MenuData.scalar(section.get(key)));
+        }
         return new MenuVariables(values);
     }
 
@@ -218,7 +257,9 @@ public final class DisplayMenuYaml {
             ConfigurationSection n = section(parent, id);
             String type = string(n, "Type", "");
             boolean area = type.equalsIgnoreCase("AREA");
-            if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Visibility");
+            boolean viewport = type.equalsIgnoreCase("VIEWPORT");
+            if (viewport) keys(n, "Enabled", "Type", "Area", "X", "Y", "Width", "Height", "Permission", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height");
+            else if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Visibility");
             else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value", "Actions", "Area", "Visibility", "Requirements", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Events");
             if (!bool(n, "Enabled", true)) continue;
             Box box = new Box(length(n, "X", new Length(0, false)), length(n, "Y", new Length(0, false)),
@@ -229,7 +270,10 @@ public final class DisplayMenuYaml {
             visibility.addAll(conditions(n, "Visibility"));
             if (visibility.size() > 64) throw invalid(n, "Visibility", "too many inherited conditions");
             String permission = string(n, "Permission", "");
-            if (area) {
+            if (viewport) {
+                if (!visibility.isEmpty()) throw invalid(n, "Visibility", "viewport slots require a static parent layout");
+                result.add(new Element<>(id, box, permission, null, List.of(), Style.viewport(string(n, "Area", ""))));
+            } else if (area) {
                 Layout layout = n.contains("Layout") ? layout(section(n, "Layout")) : Layout.absolute();
                 result.add(new Element<>(id, box, permission, layout, elements(section(n, "Components"), depth + 1, count, visibility), null));
             } else {
@@ -328,17 +372,20 @@ public final class DisplayMenuYaml {
         if (kind != Kind.BUTTON && (!hover.isBlank() || !disabled.isBlank())) throw invalid(n, "Hover_Block", "only buttons have states");
         Action action = action(n);
         return new Style(kind, integer(n, "Layer", 1), string(n, "Interaction_Permission", ""),
-                block, hover, disabled, number(n, "Thickness", .003), text, item, action, visibility, conditions(n, "Requirements"), events(n, true));
+                block, hover, disabled, number(n, "Thickness", .003), text, item, action, visibility, conditions(n, "Requirements"), events(n, true), "");
     }
 
     /**
      * Compiles a bounded repeating viewport, independently of other data areas.
      * @param g grid section
+     * @param slot optional placement resolved from the root component tree
      * @return compiled grid
      */
-    private static Grid grid(ConfigurationSection g) {
+    private static Grid grid(ConfigurationSection g, DisplayComponentTree.Viewport slot) {
         keys(g, "X", "Y", "Width", "Height", "Columns", "Rows", "Gap", "Navigation", "Template", "Scrollbar", "Scroll_Interpolation_Ticks");
-        Rect bounds = rect(g);
+        if (slot != null && List.of("X", "Y", "Width", "Height").stream().anyMatch(g::contains))
+            throw invalid(g, "Grid", "geometry is already defined by its viewport slot");
+        Rect bounds = slot == null ? rect(g) : slot.bounds();
         int columns = integer(g, "Columns", 1), rows = integer(g, "Rows", 1);
         double gap = number(g, "Gap", 0);
         if (columns < 1 || rows < 1 || (long) columns * rows > 256 || gap < 0)
@@ -466,18 +513,18 @@ public final class DisplayMenuYaml {
     /**
      * Resolves named component templates on a detached configuration copy before strict compilation.
      * @param root source configuration
+     * @param schema owner-scoped extension registry
      * @return expanded configuration
      */
-    private static ConfigurationSection expandTemplates(ConfigurationSection root) {
-        if (!root.contains("Templates")) return root;
-        ConfigurationSection templates = section(root, "Templates");
-        if (templates.getKeys(false).size() > 128) throw invalid(root, "Templates", "too many templates");
+    private static ConfigurationSection expandTemplates(ConfigurationSection root, DisplaySchemaRegistry schema) {
+        ConfigurationSection templates = root.contains("Templates") ? section(root, "Templates") : null;
+        if (templates != null && templates.getKeys(false).size() > 128) throw invalid(root, "Templates", "too many templates");
         YamlConfiguration copy = new YamlConfiguration();
         int[] count = {0};
         for (String key : root.getKeys(false)) {
             if (key.equals("Templates")) continue;
             Object raw = root.get(key);
-            write(copy, key, raw instanceof ConfigurationSection child ? expand(child, templates, 0, count) : raw);
+            write(copy, key, raw instanceof ConfigurationSection child ? expand(child, templates, schema, 0, count) : raw);
         }
         return copy;
     }
@@ -485,26 +532,51 @@ public final class DisplayMenuYaml {
     /**
      * Expands nested sections and Use_Template references, with bounded recursion and expansion.
      * @param source source section
-     * @param templates named templates
+     * @param templates named templates, or null
+     * @param schema owner-scoped extension registry
      * @param depth expansion depth
      * @param count shared expansion counter
      * @return independent map suitable for YAML compilation
      */
-    private static Map<String, Object> expand(ConfigurationSection source, ConfigurationSection templates, int depth, int[] count) {
+    private static Map<String, Object> expand(ConfigurationSection source, ConfigurationSection templates, DisplaySchemaRegistry schema, int depth, int[] count) {
         if (depth > 48 || ++count[0] > 8192) throw invalid(source, "Use_Template", "template expansion limit or cycle");
         Map<String, Object> result = new LinkedHashMap<>();
         if (source.contains("Use_Template")) {
             String name = string(source, "Use_Template", "");
             if (!name.matches("[A-Za-z0-9_-]{1,64}")) throw invalid(source, "Use_Template", "invalid template name");
-            result.putAll(expand(section(templates, name), templates, depth + 1, count));
+            if (templates == null) throw invalid(source, "Use_Template", "no templates defined");
+            result.putAll(expand(section(templates, name), templates, schema, depth + 1, count));
+        }
+        boolean extended = source.contains("Use_Extension");
+        if (extended) {
+            Map<String, Object> parameters = new LinkedHashMap<>();
+            if (source.contains("Parameters")) {
+                ConfigurationSection args = section(source, "Parameters");
+                for (String name : args.getKeys(false)) parameters.put(name, MenuData.scalar(args.get(name)));
+            }
+            Map<String, Object> properties = schema.expand(string(source, "Use_Extension", ""), parameters);
+            countExpanded(properties, count, depth);
+            properties.forEach((key, value) -> result.put(key, merge(result.get(key), value)));
         }
         for (String key : source.getKeys(false)) {
-            if (key.equals("Use_Template")) continue;
+            if (key.equals("Use_Template") || extended && (key.equals("Use_Extension") || key.equals("Parameters"))) continue;
             Object raw = source.get(key);
-            Object value = raw instanceof ConfigurationSection child ? expand(child, templates, depth + 1, count) : raw;
+            Object value = raw instanceof ConfigurationSection child ? expand(child, templates, schema, depth + 1, count) : raw;
             result.put(key, merge(result.get(key), value));
         }
         return result;
+    }
+
+    /**
+     * Charges extension-generated properties to the shared compilation budget as well as their local cap.
+     * @param value generated property tree
+     * @param count shared expansion counter
+     * @param depth current expansion depth
+     */
+    private static void countExpanded(Object value, int[] count, int depth) {
+        if (depth > 48 || ++count[0] > 8192) throw new IllegalArgumentException("Display schema expansion limit exceeded");
+        if (value instanceof Map<?, ?> map) map.values().forEach(child -> countExpanded(child, count, depth + 1));
+        else if (value instanceof List<?> list) list.forEach(child -> countExpanded(child, count, depth + 1));
     }
 
     /**

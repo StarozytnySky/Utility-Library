@@ -82,7 +82,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
         for (var configured : definition.areas().entrySet()) {
             String id = configured.getKey();
             DisplayAreaState state = areas.get(id);
-            if (state == null || !allowed(player, configured.getValue().permission())) continue;
+            if (state == null || !allowedAll(player, configured.getValue().permissions())) continue;
             var window = state.window(player, configured.getValue());
             windows.put(id, window);
             areaPages.put(id, window.page());
@@ -95,10 +95,10 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
         definition.bindings().forEach((key, binding) -> tags.resolver(Placeholder.unparsed("binding_" + key, bindings.getOrDefault(key, binding.fallback()))));
         TagResolver common = tags.build();
         for (Node node : definition.components())
-            add(player, node, "static/" + node.id(), node.bounds(), null, common, "main", "", windows, variables, primitives, targets);
-        if (grid != null) addGrid(player, grid, "main", "", windows, common, variables, primitives, targets);
+            add(player, node, "static/" + node.id(), node.bounds(), null, common, "main", List.of(), windows, variables, primitives, targets);
+        if (grid != null) addGrid(player, grid, "main", List.of(), windows, common, variables, primitives, targets);
         for (var configured : definition.areas().entrySet()) if (windows.containsKey(configured.getKey()))
-            addGrid(player, configured.getValue().grid(), configured.getKey(), configured.getValue().permission(), windows, common, variables, primitives, targets);
+            addGrid(player, configured.getValue().grid(), configured.getKey(), configured.getValue().permissions(), windows, common, variables, primitives, targets);
         // Reverse declaration order breaks equal-depth ties deterministically.
         Collections.reverse(targets);
         targets.sort(Comparator.comparingInt(Target::layer).reversed());
@@ -111,14 +111,14 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param player viewer
      * @param grid grid geometry
      * @param area data viewport identifier
-     * @param areaPermission live viewport permission
+     * @param areaPermissions live viewport permission chain
      * @param windows all resolved viewports
      * @param common safe global bindings
      * @param variables current view-local values
      * @param primitives render output
      * @param targets hit-test output
      */
-    private static void addGrid(Player player, Grid grid, String area, String areaPermission, Map<String, DisplayAreaState.Window> windows, TagResolver common, MenuVariables variables,
+    private static void addGrid(Player player, Grid grid, String area, List<String> areaPermissions, Map<String, DisplayAreaState.Window> windows, TagResolver common, MenuVariables variables,
                                 Map<String, Primitive> primitives, List<Target> targets) {
         var window = windows.get(area);
         PageWindow page = window.page();
@@ -136,7 +136,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
             for (Node node : grid.template()) {
                 Rect r = node.bounds();
                 add(player, node, "entry/" + area + "/" + entry.id().length() + ":" + entry.id() + "/" + node.id(),
-                        new Rect(x + r.x(), y + r.y(), r.width(), r.height()), entry, resolved, area, areaPermission, windows, variables, primitives, targets);
+                        new Rect(x + r.x(), y + r.y(), r.width(), r.height()), entry, resolved, area, areaPermissions, windows, variables, primitives, targets);
             }
         }
     }
@@ -184,13 +184,13 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param entry optional data entry
      * @param tags safe text bindings
      * @param area component viewport identifier
-     * @param areaPermission live viewport permission
+     * @param areaPermissions live viewport permission chain
      * @param windows all resolved viewports
      * @param variables current view-local values
      * @param primitives render output
      * @param targets hit-test output
      */
-    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, String area, String areaPermission, Map<String, DisplayAreaState.Window> windows, MenuVariables variables,
+    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, String area, List<String> areaPermissions, Map<String, DisplayAreaState.Window> windows, MenuVariables variables,
                             Map<String, Primitive> primitives, List<Target> targets) {
         PlaneTransform transform = node.transform().shifted(rect.x() - node.bounds().x(), rect.y() - node.bounds().y());
         Action action = node.action();
@@ -215,7 +215,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
         };
         if (node.kind() == Kind.BUTTON) {
             List<String> permissions = new ArrayList<>(node.permissions());
-            if (!areaPermission.isEmpty()) permissions.add(areaPermission);
+            permissions.addAll(areaPermissions);
             targets.add(new Target(key, rect, node.layer(), interactive ? bind(action, entry, area) : new Action(ActionType.NONE, "", ""), permissions, node.interactionPermission(),
                     entry == null ? "" : entry.permission(), entry == null ? "" : entry.bypassPermission(), node.visibility(), node.requirements(), values, interactive, node.events(), transform));
         }
@@ -287,7 +287,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param permissions required permissions
      * @return whether all permissions are granted
      */
-    private static boolean allowedAll(Player viewer, List<String> permissions) {
+    static boolean allowedAll(Player viewer, List<String> permissions) {
         for (String permission : permissions) if (!allowed(viewer, permission)) return false;
         return true;
     }
