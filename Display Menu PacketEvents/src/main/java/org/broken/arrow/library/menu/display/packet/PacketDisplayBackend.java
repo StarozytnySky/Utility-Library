@@ -152,7 +152,16 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
          * @param frame next visible page
          */
         @Override
-        public void render(DisplayFrame frame) {
+        public void render(DisplayFrame frame) { renderScroll(frame, "", 0); }
+
+        /**
+         * Interpolates movement only for retained primitives of the changing viewport.
+         * @param frame next immutable visible frame
+         * @param area viewport identifier
+         * @param duration native interpolation duration in ticks
+         */
+        @Override
+        public void renderScroll(DisplayFrame frame, String area, int duration) {
             if (closed) throw new IllegalStateException("Display scene is closed");
             List<Integer> removed = new ArrayList<>();
             for (var entry : handles.entrySet()) {
@@ -179,6 +188,10 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
                     spawn(display);
                     metadata(display);
                 } else if (!handle.primitive.equals(primitive)) {
+                    boolean moving = duration > 0 && (key.startsWith("entry/" + area + "/") || key.equals("scroll/" + area + "/thumb"))
+                            && (!handle.primitive.bounds().equals(primitive.bounds()) || !handle.primitive.transform().equals(primitive.transform()));
+                    handle.entity.setInterpolationDuration(moving ? duration : 0);
+                    handle.entity.setInterpolationDelay(0);
                     configure(handle.entity, primitive);
                     metadata(handle.entity);
                     handle.primitive = primitive;
@@ -253,13 +266,14 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
             double depth = primitive.node().layer() * canvas.layerStep();
             double sx = canvas.width() / canvas.logicalWidth();
             double sy = canvas.height() / canvas.logicalHeight();
-            Quaternionf rotation = new Quaternionf(basis);
+            Quaternionf rotation = new Quaternionf(basis).rotateZ((float) -primitive.transform().angle());
+            double localScale = primitive.transform().scale();
             Vec point;
             Vector3f scale;
             if (entity instanceof BlockDisplay block) {
                 block.setBlock(blockData(material(primitive)));
-                point = geometry.point(r.x(), r.y() + r.height(), depth);
-                scale = new Vector3f((float) (r.width() * sx), (float) (r.height() * sy), (float) primitive.node().thickness());
+                point = transformedPoint(primitive, r.x(), r.y() + r.height(), depth);
+                scale = new Vector3f((float) (r.width() * sx * localScale), (float) (r.height() * sy * localScale), (float) primitive.node().thickness());
             } else if (entity instanceof TextDisplay text) {
                 var style = primitive.node().text();
                 text.text(primitive.text());
@@ -271,21 +285,34 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
                 text.setSeeThrough(style.seeThrough());
                 text.setAlignment(style.alignment());
                 // Vanilla glyphs use 1/40 world units per font pixel before entity scaling.
-                float textScale = (float) (Math.min(sx, sy) * 40 * style.scale());
+                float textScale = (float) (Math.min(sx, sy) * 40 * style.scale() * localScale);
                 double lines = Math.max(1, style.text().lines().count());
-                point = geometry.point(r.x() + r.width() * .5, r.y() + r.height() * .5 + lines * 4.5 * style.scale() + style.offsetY(),
+                point = transformedPoint(primitive, r.x() + r.width() * .5, r.y() + r.height() * .5 + lines * 4.5 * style.scale() + style.offsetY(),
                         depth + primitive.node().thickness() + .001);
                 scale = new Vector3f(textScale, textScale, textScale);
             } else if (entity instanceof ItemDisplay item) {
                 var style = primitive.node().item();
                 item.setItemStack(primitive.item());
                 item.setItemDisplayTransform(style.transform());
-                float itemScale = (float) (Math.min(r.width() * sx, r.height() * sy) * style.scale());
+                float itemScale = (float) (Math.min(r.width() * sx, r.height() * sy) * style.scale() * localScale);
                 rotation.rotateYXZ((float) Math.toRadians(style.yaw()), (float) Math.toRadians(style.pitch()), (float) Math.toRadians(style.roll()));
-                point = geometry.point(r.x() + r.width() * .5, r.y() + r.height() * .5, depth + itemScale * .5);
+                point = transformedPoint(primitive, r.x() + r.width() * .5, r.y() + r.height() * .5, depth + itemScale * .5);
                 scale = new Vector3f(itemScale, itemScale, itemScale);
             } else throw new IllegalArgumentException("Unsupported display type");
             entity.setTransformation(new Transformation(vector(point.subtract(geometry.center())), rotation, scale, new Quaternionf()));
+        }
+
+        /**
+         * Projects the same transformed logical point used by the hit-testing engine.
+         * @param primitive visual descriptor
+         * @param x original horizontal position
+         * @param y original vertical position
+         * @param depth depth toward the viewer
+         * @return world-space position
+         */
+        private Vec transformedPoint(Primitive primitive, double x, double y, double depth) {
+            var point = primitive.transform().apply(x, y);
+            return geometry.point(point.x(), point.y(), depth);
         }
 
         /** @param entity configured unspawned display whose network identity will be sent to the viewer */

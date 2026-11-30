@@ -2,6 +2,9 @@ package org.broken.arrow.library.menu.display;
 
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
 import org.broken.arrow.library.menu.core.MenuData;
+import org.broken.arrow.library.menu.core.PlaneTransform;
+import org.broken.arrow.library.menu.core.MenuEventBindings;
+import org.broken.arrow.library.menu.core.MenuViewEvent.Type;
 import org.broken.arrow.library.menu.core.MenuVariables;
 import org.broken.arrow.library.menu.core.MenuRefreshPolicy;
 import org.broken.arrow.library.menu.core.LayoutTree.*;
@@ -52,7 +55,7 @@ public final class DisplayMenuYaml {
      * @return compiled definition
      */
     public static DisplayMenuDefinition compile(String id, ConfigurationSection root) {
-        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas", "Variables", "Update");
+        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas", "Variables", "Update", "Async_Provider", "Events", "Bindings");
         root = expandTemplates(root);
         ConfigurationSection c = section(root, "Canvas");
         keys(c, "Width", "Height", "World_Width", "World_Height", "Distance", "Layer_Step", "View_Range", "Block_Light", "Sky_Light");
@@ -60,10 +63,10 @@ public final class DisplayMenuYaml {
                 number(c, "World_Width", 3.6), number(c, "World_Height", 2.52), number(c, "Distance", 3.5),
                 number(c, "Layer_Step", .01), (float) number(c, "View_Range", 1), integer(c, "Block_Light", 15), integer(c, "Sky_Light", 15));
         ConfigurationSection i = section(root, "Input");
-        keys(i, "Select", "Close", "Click_Cooldown", "Max_Movement", "Close_On_Damage");
+        keys(i, "Select", "Close", "Click_Cooldown", "Max_Movement", "Close_On_Damage", "Scroll_Mode");
         Input input = new Input(enumeration(i, "Select", Select.class, Select.LEFT_CLICK),
                 enumeration(i, "Close", Close.class, Close.SWAP_HAND), integer(i, "Click_Cooldown", 4),
-                number(i, "Max_Movement", .35), bool(i, "Close_On_Damage", true));
+                number(i, "Max_Movement", .35), bool(i, "Close_On_Damage", true), enumeration(i, "Scroll_Mode", ScrollMode.class, ScrollMode.PAGE));
         List<Node> nodes = tree(section(root, "Components")).compile(canvas.logicalWidth(), canvas.logicalHeight());
         Grid grid = root.contains("Grid") ? grid(section(root, "Grid")) : null;
         Map<String, Area> areas = new LinkedHashMap<>();
@@ -72,8 +75,8 @@ public final class DisplayMenuYaml {
             if (definitions.getKeys(false).size() > 8) throw invalid(root, "Data_Areas", "too many areas");
             for (String key : definitions.getKeys(false)) {
                 ConfigurationSection area = section(definitions, key);
-                keys(area, "Grid", "Data", "Permission");
-                areas.put(key, new Area(grid(section(area, "Grid")), data(area), string(area, "Permission", "")));
+                keys(area, "Grid", "Data", "Permission", "Update");
+                areas.put(key, new Area(grid(section(area, "Grid")), data(area), string(area, "Permission", ""), area.contains("Update") ? refreshPolicy(area) : null));
             }
         }
         DisplayCameraDefinition camera = camera(root);
@@ -95,7 +98,24 @@ public final class DisplayMenuYaml {
         }
         DisplayHudDefinition hud = hud(root);
         return new DisplayMenuDefinition(id, bool(root, "Enabled", false), string(root, "Permission", ""), canvas, input,
-                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""), data(root), areas, variables(root), refreshPolicy(root));
+                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""), data(root), areas, variables(root), refreshPolicy(root), string(root, "Async_Provider", ""), events(root, false), bindings(root));
+    }
+
+    /**
+     * Compiles named plain-text bindings for localization or optional external placeholders.
+     * @param root menu configuration
+     * @return immutable provider declarations
+     */
+    private static Map<String, DisplayTextBinding> bindings(ConfigurationSection root) {
+        if (!root.contains("Bindings")) return Map.of();
+        ConfigurationSection section = section(root, "Bindings");
+        Map<String, DisplayTextBinding> result = new LinkedHashMap<>();
+        for (String key : section.getKeys(false)) {
+            ConfigurationSection binding = section(section, key);
+            keys(binding, "Provider", "Value", "Fallback");
+            result.put(key, new DisplayTextBinding(string(binding, "Provider", ""), string(binding, "Value", ""), string(binding, "Fallback", "")));
+        }
+        return Map.copyOf(result);
     }
 
     /**
@@ -198,12 +218,13 @@ public final class DisplayMenuYaml {
             ConfigurationSection n = section(parent, id);
             String type = string(n, "Type", "");
             boolean area = type.equalsIgnoreCase("AREA");
-            if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Visibility");
-            else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value", "Actions", "Area", "Visibility", "Requirements", "Margin", "Anchor_X", "Anchor_Y", "Weight");
+            if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Visibility");
+            else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value", "Actions", "Area", "Visibility", "Requirements", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Events");
             if (!bool(n, "Enabled", true)) continue;
             Box box = new Box(length(n, "X", new Length(0, false)), length(n, "Y", new Length(0, false)),
                     length(n, "Width", null), length(n, "Height", null), number(n, "Margin", 0),
-                    enumeration(n, "Anchor_X", Alignment.class, Alignment.START), enumeration(n, "Anchor_Y", Alignment.class, Alignment.START), number(n, "Weight", 1));
+                    enumeration(n, "Anchor_X", Alignment.class, Alignment.START), enumeration(n, "Anchor_Y", Alignment.class, Alignment.START), number(n, "Weight", 1),
+                    optionalLength(n, "Min_Width"), optionalLength(n, "Max_Width"), optionalLength(n, "Min_Height"), optionalLength(n, "Max_Height"), transform(n));
             var visibility = new ArrayList<>(inherited);
             visibility.addAll(conditions(n, "Visibility"));
             if (visibility.size() > 64) throw invalid(n, "Visibility", "too many inherited conditions");
@@ -217,6 +238,29 @@ public final class DisplayMenuYaml {
             }
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * Compiles the post-layout local scale, pivot, rotation and translation.
+     * @param node component or area configuration
+     * @return immutable local transform
+     */
+    private static PlaneTransform.Local transform(ConfigurationSection node) {
+        if (!node.contains("Transform")) return PlaneTransform.Local.identity();
+        ConfigurationSection settings = section(node, "Transform");
+        keys(settings, "Scale", "Rotation", "Pivot_X", "Pivot_Y", "Offset_X", "Offset_Y");
+        return new PlaneTransform.Local(number(settings, "Scale", 1), number(settings, "Rotation", 0),
+                number(settings, "Pivot_X", .5), number(settings, "Pivot_Y", .5), number(settings, "Offset_X", 0), number(settings, "Offset_Y", 0));
+    }
+
+    /**
+     * Reads an optional size constraint, leaving undeclared constraints unbounded.
+     * @param node component configuration
+     * @param key size property
+     * @return configured length, or null when absent
+     */
+    private static Length optionalLength(ConfigurationSection node, String key) {
+        return node.contains(key) ? length(node, key, null) : null;
     }
 
     /**
@@ -284,7 +328,7 @@ public final class DisplayMenuYaml {
         if (kind != Kind.BUTTON && (!hover.isBlank() || !disabled.isBlank())) throw invalid(n, "Hover_Block", "only buttons have states");
         Action action = action(n);
         return new Style(kind, integer(n, "Layer", 1), string(n, "Interaction_Permission", ""),
-                block, hover, disabled, number(n, "Thickness", .003), text, item, action, visibility, conditions(n, "Requirements"));
+                block, hover, disabled, number(n, "Thickness", .003), text, item, action, visibility, conditions(n, "Requirements"), events(n, true));
     }
 
     /**
@@ -293,16 +337,25 @@ public final class DisplayMenuYaml {
      * @return compiled grid
      */
     private static Grid grid(ConfigurationSection g) {
-        keys(g, "X", "Y", "Width", "Height", "Columns", "Rows", "Gap", "Navigation", "Template");
+        keys(g, "X", "Y", "Width", "Height", "Columns", "Rows", "Gap", "Navigation", "Template", "Scrollbar", "Scroll_Interpolation_Ticks");
         Rect bounds = rect(g);
         int columns = integer(g, "Columns", 1), rows = integer(g, "Rows", 1);
         double gap = number(g, "Gap", 0);
         if (columns < 1 || rows < 1 || (long) columns * rows > 256 || gap < 0)
             throw invalid(g, "Columns/Rows/Gap", "invalid grid dimensions");
-        double cellWidth = (bounds.width() - gap * (columns - 1)) / columns;
-        double cellHeight = (bounds.height() - gap * (rows - 1)) / rows;
-        return new Grid(bounds, columns, rows, gap, enumeration(g, "Navigation", GridNavigation.class, GridNavigation.PAGED),
-                tree(section(g, "Template")).compile(cellWidth, cellHeight));
+        GridNavigation navigation = enumeration(g, "Navigation", GridNavigation.class, GridNavigation.PAGED);
+        Scrollbar scrollbar = null;
+        if (g.contains("Scrollbar")) {
+            ConfigurationSection bar = section(g, "Scrollbar");
+            keys(bar, "Enabled", "Size", "Gap", "Min_Thumb", "Track", "Thumb", "Layer");
+            if (bool(bar, "Enabled", true)) scrollbar = new Scrollbar(number(bar, "Size", 8), number(bar, "Gap", 4),
+                    number(bar, "Min_Thumb", 12), block(bar, "Track", "minecraft:black_concrete"),
+                    block(bar, "Thumb", "minecraft:light_blue_concrete"), integer(bar, "Layer", 3));
+        }
+        Rect content = Grid.contentBounds(bounds, navigation, scrollbar);
+        double cellWidth = (content.width() - gap * (columns - 1)) / columns;
+        double cellHeight = (content.height() - gap * (rows - 1)) / rows;
+        return new Grid(bounds, columns, rows, gap, navigation, tree(section(g, "Template")).compile(cellWidth, cellHeight), scrollbar, integer(g, "Scroll_Interpolation_Ticks", 0));
     }
 
     /**
@@ -344,6 +397,41 @@ public final class DisplayMenuYaml {
             result.add(new MenuData.Condition(string(rule, "Field", ""), enumeration(rule, "Operator", MenuData.Operator.class, MenuData.Operator.EQ), rule.get("Value")));
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * Compiles declarative notification callbacks without accepting arbitrary commands or scripts.
+     * @param root view or leaf component
+     * @param component whether only component-scoped events are allowed
+     * @return immutable ordered bindings
+     */
+    private static MenuEventBindings events(ConfigurationSection root, boolean component) {
+        if (!root.contains("Events")) return MenuEventBindings.empty();
+        ConfigurationSection section = section(root, "Events");
+        Map<Type, List<String>> result = new LinkedHashMap<>();
+        for (String key : section.getKeys(false)) {
+            Type type = switch (key) {
+                case "On_Open" -> Type.OPEN;
+                case "On_Close" -> Type.CLOSE;
+                case "On_Hover" -> Type.HOVER_ENTER;
+                case "On_Hover_Exit" -> Type.HOVER_EXIT;
+                case "On_Click" -> Type.CLICK;
+                case "On_Deny" -> Type.DENIED;
+                case "On_Page_Change" -> Type.PAGE_CHANGED;
+                case "On_View_Change" -> Type.DATA_VIEW_CHANGED;
+                case "On_Value_Change" -> Type.VARIABLES_CHANGED;
+                case "On_Refresh" -> Type.DATA_REFRESHED;
+                case "On_Refresh_Failed" -> Type.DATA_REFRESH_FAILED;
+                default -> throw invalid(section, key, "unknown event");
+            };
+            if (component && type != Type.CLICK && type != Type.DENIED && type != Type.HOVER_ENTER && type != Type.HOVER_EXIT)
+                throw invalid(section, key, "not a component event");
+            Object raw = section.get(key);
+            if (!(raw instanceof List<?> list) || list.stream().anyMatch(value -> !(value instanceof String)))
+                throw invalid(section, key, "expected list of registered event callback keys");
+            result.put(type, section.getStringList(key));
+        }
+        return new MenuEventBindings(result);
     }
 
     /**

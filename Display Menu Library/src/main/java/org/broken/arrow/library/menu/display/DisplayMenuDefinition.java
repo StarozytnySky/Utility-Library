@@ -2,11 +2,13 @@ package org.broken.arrow.library.menu.display;
 
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
 import org.broken.arrow.library.menu.core.PageWindow;
+import org.broken.arrow.library.menu.core.PlaneTransform;
 import org.bukkit.Material;
 import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.TextDisplay;
 
 import org.broken.arrow.library.menu.core.MenuData;
+import org.broken.arrow.library.menu.core.MenuEventBindings;
 import org.broken.arrow.library.menu.core.MenuVariables;
 import org.broken.arrow.library.menu.core.MenuRefreshPolicy;
 
@@ -22,7 +24,7 @@ import java.util.Set;
 public record DisplayMenuDefinition(String id, boolean enabled, String permission, Canvas canvas,
                                     Input input, List<Node> components, Grid grid, int maxEntities,
                                     DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector,
-                                    List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey, Data data, Map<String, Area> areas, MenuVariables variables, MenuRefreshPolicy refreshPolicy) {
+                                    List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey, Data data, Map<String, Area> areas, MenuVariables variables, MenuRefreshPolicy refreshPolicy, String asyncProvider, MenuEventBindings events, Map<String, DisplayTextBinding> bindings) {
     /**
      * Validates the definition and its worst-case visible entity budget.
      * @param id menu identifier
@@ -43,6 +45,9 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param areas optional independently virtualized provider-backed grids
      * @param variables initial view-local scalar declarations
      * @param refreshPolicy automatic provider refresh policy
+     * @param asyncProvider optional worker-backed refresh provider for explicit snapshot views
+     * @param events trusted view event bindings
+     * @param bindings registered plain-text providers
      */
     public DisplayMenuDefinition {
         if (id == null || id.isBlank() || maxEntities < 1 || maxEntities > 512)
@@ -56,8 +61,15 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         Objects.requireNonNull(data);
         Objects.requireNonNull(variables);
         Objects.requireNonNull(refreshPolicy);
-        if (refreshPolicy.mode() != MenuRefreshPolicy.Mode.MANUAL && data.provider().isEmpty())
-            throw new IllegalArgumentException("Automatic refresh requires a provider");
+        Objects.requireNonNull(asyncProvider);
+        Objects.requireNonNull(events);
+        bindings = Map.copyOf(bindings);
+        if (bindings.size() > 32 || bindings.keySet().stream().anyMatch(key -> !key.matches("[a-z0-9_]{1,48}")))
+            throw new IllegalArgumentException("Invalid text bindings");
+        if (!asyncProvider.isEmpty() && (!asyncProvider.matches("[a-z0-9_.-]+:[a-z0-9_./-]+") || !data.provider().isEmpty() || !areas.isEmpty()))
+            throw new IllegalArgumentException("Async refresh requires an explicit snapshot view without data areas");
+        if (refreshPolicy.mode() != MenuRefreshPolicy.Mode.MANUAL && refreshPolicy.mode() != MenuRefreshPolicy.Mode.STATIC && data.provider().isEmpty())
+            throw new IllegalArgumentException("Automatic refresh requires a synchronous provider");
         areas = Collections.unmodifiableMap(new LinkedHashMap<>(areas));
         if (areas.size() > 8) throw new IllegalArgumentException("Too many data areas");
         if (!backActionKey.isEmpty() && input.close() == Close.SWAP_HAND)
@@ -74,7 +86,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         if (grid != null) {
             validateRect(grid.bounds(), canvas.logicalWidth(), canvas.logicalHeight());
             validateVariables(grid.template(), variables);
-            count += (long) grid.pageSize() * grid.template().stream().mapToLong(Node::primitiveCount).sum();
+            count += grid.entityBudget();
         }
         for (var entry : areas.entrySet()) {
             String key = entry.getKey();
@@ -85,9 +97,14 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             if (grid != null && overlaps(grid.bounds(), area.grid().bounds())) throw new IllegalArgumentException("Overlapping data grids: " + key);
             for (var other : areas.entrySet()) if (!key.equals(other.getKey()) && overlaps(area.grid().bounds(), other.getValue().grid().bounds()))
                 throw new IllegalArgumentException("Overlapping data grids: " + key + "/" + other.getKey());
-            count += (long) area.grid().pageSize() * area.grid().template().stream().mapToLong(Node::primitiveCount).sum();
+            count += area.grid().entityBudget();
         }
         if (!areas.isEmpty() && data.provider().isEmpty()) throw new IllegalArgumentException("Data areas require a primary provider");
+        double ratioX = canvas.width() / canvas.logicalWidth(), ratioY = canvas.height() / canvas.logicalHeight();
+        if (Math.abs(ratioX - ratioY) > 1e-9 && (components.stream().anyMatch(node -> node.transform().rotated())
+                || grid != null && grid.template().stream().anyMatch(node -> node.transform().rotated())
+                || areas.values().stream().anyMatch(area -> area.grid().template().stream().anyMatch(node -> node.transform().rotated()))))
+            throw new IllegalArgumentException("Rotated components require equal logical-to-world axis scales");
         if (count > maxEntities) throw new IllegalArgumentException("Menu " + id + " exceeds entity budget: " + count + "/" + maxEntities);
     }
 
@@ -98,7 +115,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      */
     public DisplayMenuDefinition withCamera(DisplayCameraDefinition replacement) {
         return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
-                replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey, data, areas, variables, refreshPolicy);
+                replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey, data, areas, variables, refreshPolicy, asyncProvider, events, bindings);
     }
 
     /**
@@ -135,6 +152,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         for (Node node : nodes) {
             if (!ids.add(node.id())) throw new IllegalArgumentException("Duplicate node " + node.id());
             validateRect(node.bounds(), width, height);
+            validateRect(node.transform().bounds(node.bounds()), width, height);
         }
     }
 
@@ -145,7 +163,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param height parent height
      */
     private static void validateRect(Rect rect, double width, double height) {
-        if (rect.x() < 0 || rect.y() < 0 || rect.x() + rect.width() > width + 1e-6 || rect.y() + rect.height() > height + 1e-6)
+        if (rect.x() < -1e-6 || rect.y() < -1e-6 || rect.x() + rect.width() > width + 1e-6 || rect.y() + rect.height() > height + 1e-6)
             throw new IllegalArgumentException("Component outside its parent canvas: " + rect);
     }
 
@@ -161,12 +179,13 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     }
 
     /** Independent provider-backed data viewport with its own filter and page state. */
-    public record Area(Grid grid, Data data, String permission) {
+    public record Area(Grid grid, Data data, String permission, MenuRefreshPolicy refreshPolicy) {
         /**
          * Requires an explicitly registered provider and valid viewport.
          * @param grid compiled grid
          * @param data independent provider and named views
          * @param permission optional area access permission
+         * @param refreshPolicy independent update policy, or null to inherit the menu policy
          */
         public Area {
             Objects.requireNonNull(grid);
@@ -242,7 +261,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     public enum Close { SWAP_HAND, SNEAK }
 
     /** Modal interaction policy; essential world protection is not optional. */
-    public record Input(Select select, Close close, int clickCooldown, double maxMovement, boolean closeOnDamage) {
+    public record Input(Select select, Close close, int clickCooldown, double maxMovement, boolean closeOnDamage, ScrollMode scrollMode) {
         /**
          * Validates input settings.
          * @param select primary input
@@ -250,14 +269,19 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
          * @param clickCooldown minimum ticks between accepted clicks
          * @param maxMovement maximum eye movement before closing
          * @param closeOnDamage whether damage closes the menu
+         * @param scrollMode whether held-slot navigation changes the viewport or focus
          */
         public Input {
             Objects.requireNonNull(select);
             Objects.requireNonNull(close);
+            Objects.requireNonNull(scrollMode);
             if (clickCooldown < 1 || clickCooldown > 100 || !Double.isFinite(maxMovement) || maxMovement < .05 || maxMovement > 4)
                 throw new IllegalArgumentException("Invalid input settings");
         }
     }
+
+    /** Optional detached scroll gesture behavior. */
+    public enum ScrollMode { PAGE, FOCUS }
 
     /** Initial declarative component types. */
     public enum Kind { PANEL, LABEL, BUTTON, ITEM, BLOCK }
@@ -355,7 +379,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     /** An immutable component definition. Block data is retained as a canonical string. */
     public record Node(String id, Kind kind, Rect bounds, int layer, List<String> permissions, String interactionPermission, String blockData,
                        String hoverBlockData, String disabledBlockData, double thickness, TextStyle text,
-                       ItemStyle item, Action action, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements) {
+                       ItemStyle item, Action action, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, MenuEventBindings events, PlaneTransform transform) {
         /**
          * Validates render properties and component/action compatibility.
          * @param id local component identifier
@@ -373,6 +397,8 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
          * @param action action descriptor
          * @param visibility inherited and local entry visibility conditions
          * @param requirements entry interaction conditions
+         * @param events trusted component event bindings
+         * @param transform resolved logical plane transform
          */
         public Node {
             if (id == null || !id.matches("[A-Za-z0-9_-]{1,64}(/[A-Za-z0-9_-]{1,64}){0,16}") || layer < 0 || layer > 63
@@ -388,10 +414,13 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             Objects.requireNonNull(hoverBlockData);
             Objects.requireNonNull(disabledBlockData);
             Objects.requireNonNull(action);
+            Objects.requireNonNull(events);
+            Objects.requireNonNull(transform);
             if ((kind == Kind.PANEL || kind == Kind.BLOCK || kind == Kind.BUTTON) && blockData.isBlank())
                 throw new IllegalArgumentException("Missing block data: " + id);
             if ((kind == Kind.LABEL || kind == Kind.BUTTON) != (text != null)) throw new IllegalArgumentException("Invalid text component: " + id);
             if ((kind == Kind.ITEM) != (item != null)) throw new IllegalArgumentException("Invalid item component: " + id);
+            if (kind != Kind.BUTTON && !events.handlers().isEmpty()) throw new IllegalArgumentException("Only buttons accept component events: " + id);
             if (kind != Kind.BUTTON && (action.type() != ActionType.NONE || !interactionPermission.isEmpty() || !requirements.isEmpty())) throw new IllegalArgumentException("Only buttons accept actions: " + id);
         }
 
@@ -403,7 +432,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     public enum GridNavigation { PAGED, SCROLL_ROWS, SCROLL_COLUMNS }
 
     /** A single virtualized grid with a reusable cell template and bounded navigation. */
-    public record Grid(Rect bounds, int columns, int rows, double gap, GridNavigation navigation, List<Node> template) {
+    public record Grid(Rect bounds, int columns, int rows, double gap, GridNavigation navigation, List<Node> template, Scrollbar scrollbar, int scrollInterpolationTicks) {
         /**
          * Validates the reusable cell template against actual cell dimensions.
          * @param bounds grid bounds
@@ -412,15 +441,19 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
          * @param gap logical spacing
          * @param navigation paging or sliding viewport strategy
          * @param template cell-local component definitions
+         * @param scrollbar optional passive viewport position indicator
+         * @param scrollInterpolationTicks native retained-cell interpolation duration (0-5 ticks)
          */
         public Grid {
             Objects.requireNonNull(bounds);
             Objects.requireNonNull(navigation);
             template = List.copyOf(template);
-            if (columns < 1 || rows < 1 || (long) columns * rows > 256 || !Double.isFinite(gap) || gap < 0 || template.isEmpty())
+            if (columns < 1 || rows < 1 || (long) columns * rows > 256 || !Double.isFinite(gap) || gap < 0 || template.isEmpty()
+                    || scrollInterpolationTicks < 0 || scrollInterpolationTicks > 5)
                 throw new IllegalArgumentException("Invalid grid settings");
-            double width = (bounds.width() - gap * (columns - 1)) / columns;
-            double height = (bounds.height() - gap * (rows - 1)) / rows;
+            Rect content = contentBounds(bounds, navigation, scrollbar);
+            double width = (content.width() - gap * (columns - 1)) / columns;
+            double height = (content.height() - gap * (rows - 1)) / rows;
             if (width <= 0 || height <= 0) throw new IllegalArgumentException("Grid spacing exceeds its bounds");
             validateNodes(template, width, height);
         }
@@ -455,8 +488,50 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         /** @return number of entries in the visible window */
         public int pageSize() { return columns * rows; }
         /** @return logical cell width */
-        public double cellWidth() { return (bounds.width() - gap * (columns - 1)) / columns; }
+        public double cellWidth() { return (contentBounds().width() - gap * (columns - 1)) / columns; }
         /** @return logical cell height */
-        public double cellHeight() { return (bounds.height() - gap * (rows - 1)) / rows; }
+        public double cellHeight() { return (contentBounds().height() - gap * (rows - 1)) / rows; }
+
+        /** @return reserved viewport excluding the optional scrollbar */
+        public Rect contentBounds() { return contentBounds(bounds, navigation, scrollbar); }
+
+        /**
+         * Computes a viewport excluding a fixed-width indicator, without changing its origin.
+         * @param bounds original viewport
+         * @param navigation scroll direction
+         * @param scrollbar optional indicator
+         * @return usable content rectangle
+         */
+        public static Rect contentBounds(Rect bounds, GridNavigation navigation, Scrollbar scrollbar) {
+            if (scrollbar == null) return bounds;
+            double reserved = scrollbar.size() + scrollbar.gap();
+            boolean horizontal = navigation == GridNavigation.SCROLL_COLUMNS;
+            return new Rect(bounds.x(), bounds.y(), bounds.width() - (horizontal ? 0 : reserved), bounds.height() - (horizontal ? reserved : 0));
+        }
+
+        /** @return worst-case entity count, including the optional indicator */
+        public long entityBudget() {
+            return (long) pageSize() * template.stream().mapToLong(Node::primitiveCount).sum() + (scrollbar == null ? 0 : 2);
+        }
+
     }
+    /** A passive scrollbar reserved inside the right or bottom edge of a data viewport. */
+    public record Scrollbar(double size, double gap, double minThumb, String track, String thumb, int layer) {
+        /**
+         * Validates material, logical dimensions and render layer before frame compilation.
+         * @param size indicator thickness in logical units
+         * @param gap reserved spacing before the indicator
+         * @param minThumb minimum thumb length in logical units
+         * @param track canonical track block state
+         * @param thumb canonical thumb block state
+         * @param layer track render layer; thumb is rendered one layer in front
+         */
+        public Scrollbar {
+            if (!Double.isFinite(size) || size <= 0 || !Double.isFinite(gap) || gap < 0
+                    || !Double.isFinite(minThumb) || minThumb <= 0 || track == null || track.isBlank()
+                    || thumb == null || thumb.isBlank() || layer < 0 || layer >= 63)
+                throw new IllegalArgumentException("Invalid scrollbar settings");
+        }
+    }
+
 }

@@ -6,7 +6,7 @@ import java.util.UUID;
 /** Immutable observation of a logical view, independent of the renderer and Bukkit objects. */
 public record MenuViewEvent(UUID viewer, UUID view, String menu, Type type, String detail) {
     /** Observable transitions; these notifications never grant permission or execute an action. */
-    public enum Type { OPEN, CLOSE, FOCUS_CHANGED, CLICK, PAGE_CHANGED, DATA_VIEW_CHANGED, VARIABLES_CHANGED, DATA_REFRESHED }
+    public enum Type { OPEN, CLOSE, FOCUS_CHANGED, HOVER_ENTER, HOVER_EXIT, CLICK, DENIED, PAGE_CHANGED, DATA_VIEW_CHANGED, VARIABLES_CHANGED, DATA_REFRESHED, DATA_REFRESH_FAILED }
 
     /**
      * Freezes a notification for deferred delivery after the renderer operation finishes.

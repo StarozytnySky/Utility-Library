@@ -38,7 +38,52 @@ public final class CoreSmoke {
         sessions();
         isolatedClassloader();
         actions();
+        m2Closure();
         System.out.println("Core checks passed: " + checks);
+    }
+
+    /** Verifies scoped clocks, catalog publication, routing, scroll geometry and transformed hitboxes. */
+    private static void m2Closure() {
+        var change = new MenuRefreshPolicy(MenuRefreshPolicy.Mode.ON_CHANGE, 20);
+        var interval = new MenuRefreshPolicy(MenuRefreshPolicy.Mode.INTERVAL, 40);
+        var left = new MenuUpdateClock(0, change);
+        var right = new MenuUpdateClock(0, interval);
+        left.invalidate();
+        check(!left.due(19, change));
+        check(left.due(20, change));
+        check(!right.due(20, interval));
+        left.refreshed(20, change);
+        check(!left.due(40, change));
+        check(right.due(40, interval));
+        left.invalidate();
+        check(left.due(40, change));
+        var registry = new MenuRegistry<String>();
+        registry.replaceAll(Map.of("old", "original"), value -> {});
+        rejects(() -> registry.replaceAll(Map.of("new", "invalid"), value -> { throw new IllegalArgumentException(); }));
+        check(registry.find("old").orElseThrow().equals("original"));
+        check(registry.find("new").isEmpty());
+        var router = new MenuService<String>();
+        var permission = new java.util.concurrent.atomic.AtomicBoolean(true);
+        check(router.open("context", value -> permission.get(), value -> { permission.set(false); return false; }, value -> { throw new AssertionError(); }) == MenuService.Result.DENIED);
+        check(router.open("context", value -> true, value -> false, value -> true) == MenuService.Result.FALLBACK);
+        check(router.open("context", value -> true, value -> true, value -> { throw new AssertionError(); }) == MenuService.Result.PREFERRED);
+        var rect = new Rect(10, 10, 100, 40);
+        var transform = new PlaneTransform.Local(.8, 45, .5, .5, 0, 0).resolve(rect);
+        var point = transform.apply(60, 30);
+        check(transform.contains(rect, point.x(), point.y()));
+        var inverse = transform.inverse(point.x(), point.y());
+        check(Math.abs(inverse.x() - 60) < 1e-8 && Math.abs(inverse.y() - 30) < 1e-8);
+        check(!transform.contains(rect, 0, 0));
+        var shifted = transform.shifted(100, 200).apply(160, 230);
+        check(Math.abs(shifted.x() - point.x() - 100) < 1e-8 && Math.abs(shifted.y() - point.y() - 200) < 1e-8);
+        var first = PageWindow.sliding(20, 6, 3, 0).thumb(20, 6, 100, 8);
+        var last = PageWindow.sliding(20, 6, 3, 100).thumb(20, 6, 100, 8);
+        check(first.offset() == 0 && first.length() == 30);
+        check(Math.abs(last.offset() + last.length() - 100) < 1e-8);
+        check(PageWindow.of(0, 6, 0).thumb(0, 6, 100, 8).length() == 100);
+        var bindings = new MenuEventBindings(Map.of(MenuViewEvent.Type.DENIED, List.of("test:denied")));
+        check(bindings.keys(MenuViewEvent.Type.DENIED).equals(List.of("test:denied")));
+        rejects(() -> new MenuEventBindings(Map.of(MenuViewEvent.Type.DENIED, List.of("not-namespaced"))));
     }
 
     /** Verifies ordered, bounded observer notifications without retaining a player or scene. */

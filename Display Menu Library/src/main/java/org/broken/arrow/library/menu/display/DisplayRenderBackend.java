@@ -44,6 +44,15 @@ public interface DisplayRenderBackend extends AutoCloseable {
         /** @param frame next immutable visible frame; implementations should diff it */
         void render(DisplayFrame frame);
 
+        /**
+         * Renders a changed viewport with optional native interpolation for retained primitives.
+         * Offscreen components are removed immediately; implementations may snap instead.
+         * @param frame next immutable frame
+         * @param area changed viewport identifier
+         * @param duration interpolation duration in ticks
+         */
+        default void renderScroll(DisplayFrame frame, String area, int duration) { render(frame); }
+
         /** @param component new hovered component key, or null */
         void hover(String component);
 

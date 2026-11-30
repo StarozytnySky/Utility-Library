@@ -49,4 +49,24 @@ public record PageWindow(int page, int pageCount, int from, int to) {
 
     /** @return whether there is a next page */
     public boolean hasNext() { return page + 1 < pageCount; }
+    /**
+     * Calculates a passive scrollbar thumb in logical units for this discrete window.
+     * @param total total authorized entries
+     * @param capacity maximum visible entries
+     * @param trackLength logical track length
+     * @param minimumLength minimum thumb length
+     * @return bounded thumb offset and length
+     */
+    public Thumb thumb(int total, int capacity, double trackLength, double minimumLength) {
+        if (total < 0 || capacity < 1 || !Double.isFinite(trackLength) || trackLength <= 0
+                || !Double.isFinite(minimumLength) || minimumLength <= 0) throw new IllegalArgumentException("Invalid scrollbar geometry");
+        double fraction = total == 0 ? 1 : Math.min(1, (double) capacity / total);
+        double length = Math.min(trackLength, Math.max(minimumLength, trackLength * fraction));
+        double offset = pageCount == 1 ? 0 : (trackLength - length) * ((double) page / (pageCount - 1));
+        return new Thumb(offset, length);
+    }
+
+    /** Passive thumb geometry along one viewport axis. */
+    public record Thumb(double offset, double length) { }
+
 }

@@ -5,7 +5,7 @@ import java.util.Objects;
 /** Bounded refresh policy using the shared runtime clock, never a per-view task. */
 public record MenuRefreshPolicy(Mode mode, int intervalTicks) {
     /** Supported automatic snapshot refresh modes. Explicit refresh remains available. */
-    public enum Mode { MANUAL, INTERVAL, ON_CHANGE }
+    public enum Mode { STATIC, MANUAL, INTERVAL, ON_CHANGE, ON_HOVER, ON_CLICK }
 
     /**
      * Validates the minimum delay between automatic provider invocations.
@@ -28,6 +28,6 @@ public record MenuRefreshPolicy(Mode mode, int intervalTicks) {
      * @return whether the policy requests a refresh
      */
     public boolean due(long now, long next, boolean dirty) {
-        return now >= next && (mode == Mode.INTERVAL || mode == Mode.ON_CHANGE && dirty);
+        return now >= next && (mode == Mode.INTERVAL || dirty && (mode == Mode.ON_CHANGE || mode == Mode.ON_HOVER || mode == Mode.ON_CLICK));
     }
 }

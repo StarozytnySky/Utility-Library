@@ -44,7 +44,7 @@ public final class LayoutTree {
 
     /** Placement relative to a parent content rectangle or allocated grid cell. */
     public record Box(Length x, Length y, Length width, Length height, double margin,
-                      Alignment anchorX, Alignment anchorY, double weight) {
+                      Alignment anchorX, Alignment anchorY, double weight, Length minWidth, Length maxWidth, Length minHeight, Length maxHeight, PlaneTransform.Local transform) {
         /**
          * Creates a placement without margins or explicit anchors.
          * @param x horizontal offset
@@ -56,6 +56,20 @@ public final class LayoutTree {
             this(x, y, width, height, 0, Alignment.START, Alignment.START, 1);
         }
         /**
+         * Creates an unconstrained placement with margins and anchors.
+         * @param x horizontal offset
+         * @param y vertical offset
+         * @param width horizontal size
+         * @param height vertical size
+         * @param margin outer spacing
+         * @param anchorX horizontal anchor
+         * @param anchorY vertical anchor
+         * @param weight relative flex weight
+         */
+        public Box(Length x, Length y, Length width, Length height, double margin, Alignment anchorX, Alignment anchorY, double weight) {
+            this(x, y, width, height, margin, anchorX, anchorY, weight, null, null, null, null, PlaneTransform.Local.identity());
+        }
+        /**
          * Requires an explicit immutable placement.
          * @param x horizontal offset
          * @param y vertical offset
@@ -65,6 +79,11 @@ public final class LayoutTree {
          * @param anchorX absolute horizontal anchor
          * @param anchorY absolute vertical anchor
          * @param weight relative FLEX width
+         * @param minWidth optional minimum horizontal size
+         * @param maxWidth optional maximum horizontal size
+         * @param minHeight optional minimum vertical size
+         * @param maxHeight optional maximum vertical size
+         * @param transform local similarity transform applied after layout
          */
         public Box {
             Objects.requireNonNull(x);
@@ -73,6 +92,7 @@ public final class LayoutTree {
             Objects.requireNonNull(height);
             Objects.requireNonNull(anchorX);
             Objects.requireNonNull(anchorY);
+            Objects.requireNonNull(transform);
             if (!Double.isFinite(margin) || margin < 0 || !Double.isFinite(weight) || weight <= 0 || weight > 10000)
                 throw new IllegalArgumentException("Invalid margin or flex weight");
             if (width.value() <= 0 || height.value() <= 0) throw new IllegalArgumentException("Layout size must be positive");
@@ -124,13 +144,14 @@ public final class LayoutTree {
     }
 
     /** A flattened leaf with a stable full path and all inherited permissions. */
-    public record Resolved<T>(String id, Rect bounds, List<String> permissions, T value) {
+    public record Resolved<T>(String id, Rect bounds, List<String> permissions, T value, PlaneTransform transform) {
         /**
          * Freezes the compiled permission chain.
          * @param id slash-delimited component path
          * @param bounds absolute rectangle
          * @param permissions required permissions (AND)
          * @param value original leaf payload
+         * @param transform resolved parent and local transforms
          */
         public Resolved { permissions = List.copyOf(permissions); }
     }
@@ -145,7 +166,7 @@ public final class LayoutTree {
      */
     public static <T> List<Resolved<T>> compile(Rect root, Layout layout, List<Element<T>> children) {
         List<Resolved<T>> result = new ArrayList<>();
-        visit(root, layout, List.copyOf(children), "", List.of(), 0, new int[1], result);
+        visit(root, layout, List.copyOf(children), "", List.of(), 0, new int[1], result, PlaneTransform.identity());
         return List.copyOf(result);
     }
 
@@ -160,9 +181,10 @@ public final class LayoutTree {
      * @param depth current nesting depth
      * @param count shared element counter
      * @param result output leaves
+     * @param inherited parent transform
      */
     private static <T> void visit(Rect bounds, Layout layout, List<Element<T>> children, String path,
-                                  List<String> permissions, int depth, int[] count, List<Resolved<T>> result) {
+                                  List<String> permissions, int depth, int[] count, List<Resolved<T>> result, PlaneTransform inherited) {
         if (depth > MAX_DEPTH || children.size() > MAX_ELEMENTS - count[0])
             throw new IllegalArgumentException("Layout tree limit exceeded at " + path);
         count[0] += children.size();
@@ -203,8 +225,15 @@ public final class LayoutTree {
                 next.add(child.permission());
                 required = List.copyOf(next);
             }
-            if (child.layout() == null) result.add(new Resolved<>(id, placed, required, child.value()));
-            else visit(placed, child.layout(), child.children(), id, required, depth + 1, count, result);
+            PlaneTransform local = child.box().transform().resolve(placed);
+            Rect visual = local.bounds(placed);
+            if (visual.x() < content.x() - EPSILON || visual.y() < content.y() - EPSILON
+                    || visual.x() + visual.width() > content.x() + content.width() + EPSILON
+                    || visual.y() + visual.height() > content.y() + content.height() + EPSILON)
+                throw new IllegalArgumentException("Transformed component outside parent: " + id);
+            PlaneTransform combined = inherited.compose(local);
+            if (child.layout() == null) result.add(new Resolved<>(id, placed, required, child.value(), combined));
+            else visit(placed, child.layout(), child.children(), id, required, depth + 1, count, result, combined);
         }
     }
 
@@ -223,6 +252,8 @@ public final class LayoutTree {
         if (innerWidth <= 0 || innerHeight <= 0) throw new IllegalArgumentException("Margin consumes slot: " + id);
         double w = layout.mode() == Mode.FLEX ? innerWidth : box.width().resolve(innerWidth);
         double h = box.height().resolve(innerHeight);
+        w = constrain(w, innerWidth, box.minWidth(), box.maxWidth(), id);
+        h = constrain(h, innerHeight, box.minHeight(), box.maxHeight(), id);
         double x = box.x().resolve(innerWidth), y = box.y().resolve(innerHeight);
         if (layout.mode() != Mode.ABSOLUTE && (box.anchorX() != Alignment.START || box.anchorY() != Alignment.START))
             throw new IllegalArgumentException("Anchors require ABSOLUTE layout: " + id);
@@ -251,4 +282,20 @@ public final class LayoutTree {
     private static double align(double remaining, Alignment alignment) {
         return switch (alignment) { case START -> 0; case CENTER -> remaining / 2; case END -> remaining; };
     }
+    /**
+     * Resolves a size constraint relative to the available slot and clamps a preferred size.
+     * @param preferred preferred size
+     * @param available slot size
+     * @param minimum optional minimum
+     * @param maximum optional maximum
+     * @param id component identifier for diagnostics
+     * @return constrained size
+     */
+    private static double constrain(double preferred, double available, Length minimum, Length maximum, String id) {
+        double min = minimum == null ? 0 : minimum.resolve(available);
+        double max = maximum == null ? Double.MAX_VALUE : maximum.resolve(available);
+        if (min > max || max <= 0) throw new IllegalArgumentException("Invalid size constraints: " + id);
+        return Math.max(min, Math.min(preferred, max));
+    }
+
 }

@@ -6,6 +6,7 @@ import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
 import org.broken.arrow.library.menu.core.PageWindow;
+import org.broken.arrow.library.menu.core.PlaneTransform;
 import org.broken.arrow.library.menu.display.DisplayMenuDefinition.*;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.broken.arrow.library.menu.core.MenuData;
+import org.broken.arrow.library.menu.core.MenuEventBindings;
 import org.broken.arrow.library.menu.core.MenuVariables;
 
 /** A compiled visible page containing independent render and hit-test trees. */
@@ -48,6 +50,24 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @return render frame
      */
     public static DisplayFrame compile(Player player, DisplayMenuDefinition definition, List<DisplayEntry> entries, int requestedPage, String view, Map<String, DisplayAreaState> areas, MenuVariables variables) {
+        Map<String, String> fallback = new LinkedHashMap<>();
+        definition.bindings().forEach((key, binding) -> fallback.put(key, binding.fallback()));
+        return compile(player, definition, entries, requestedPage, view, areas, variables, fallback);
+    }
+
+    /**
+     * Resolves a visible frame from authorized snapshots and already resolved plain-text bindings.
+     * @param player viewer
+     * @param definition validated template
+     * @param entries authorized primary entries
+     * @param requestedPage requested viewport position
+     * @param view current named view
+     * @param areas authorized independent snapshots
+     * @param variables current local variables
+     * @param bindings owner-resolved plain text values
+     * @return immutable render frame
+     */
+    public static DisplayFrame compile(Player player, DisplayMenuDefinition definition, List<DisplayEntry> entries, int requestedPage, String view, Map<String, DisplayAreaState> areas, MenuVariables variables, Map<String, String> bindings) {
         Grid grid = definition.grid();
         PageWindow page = grid == null ? PageWindow.of(0, 1, requestedPage) : grid.window(entries.size(), requestedPage);
         Map<String, Primitive> primitives = new LinkedHashMap<>();
@@ -72,16 +92,17 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
                     .resolver(Placeholder.unparsed("area_" + id + "_view", window.view()));
         }
         variables.values().forEach((key, value) -> tags.resolver(Placeholder.unparsed("var_" + key, String.valueOf(value))));
+        definition.bindings().forEach((key, binding) -> tags.resolver(Placeholder.unparsed("binding_" + key, bindings.getOrDefault(key, binding.fallback()))));
         TagResolver common = tags.build();
         for (Node node : definition.components())
-            add(player, node, "static/" + node.id(), node.bounds(), null, common, "main", windows, variables, primitives, targets);
-        if (grid != null) addGrid(player, grid, "main", windows, common, variables, primitives, targets);
+            add(player, node, "static/" + node.id(), node.bounds(), null, common, "main", "", windows, variables, primitives, targets);
+        if (grid != null) addGrid(player, grid, "main", "", windows, common, variables, primitives, targets);
         for (var configured : definition.areas().entrySet()) if (windows.containsKey(configured.getKey()))
-            addGrid(player, configured.getValue().grid(), configured.getKey(), windows, common, variables, primitives, targets);
+            addGrid(player, configured.getValue().grid(), configured.getKey(), configured.getValue().permission(), windows, common, variables, primitives, targets);
         // Reverse declaration order breaks equal-depth ties deterministically.
         Collections.reverse(targets);
         targets.sort(Comparator.comparingInt(Target::layer).reversed());
-        if (primitives.size() > definition.maxEntities()) throw new IllegalStateException("Visible entity budget exceeded");
+        if (primitives.size() + definition.camera().entityCount() > definition.maxEntities()) throw new IllegalStateException("Visible entity budget exceeded");
         return new DisplayFrame(page, areaPages, primitives, targets);
     }
 
@@ -90,31 +111,68 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param player viewer
      * @param grid grid geometry
      * @param area data viewport identifier
+     * @param areaPermission live viewport permission
      * @param windows all resolved viewports
      * @param common safe global bindings
      * @param variables current view-local values
      * @param primitives render output
      * @param targets hit-test output
      */
-    private static void addGrid(Player player, Grid grid, String area, Map<String, DisplayAreaState.Window> windows, TagResolver common, MenuVariables variables,
+    private static void addGrid(Player player, Grid grid, String area, String areaPermission, Map<String, DisplayAreaState.Window> windows, TagResolver common, MenuVariables variables,
                                 Map<String, Primitive> primitives, List<Target> targets) {
         var window = windows.get(area);
         PageWindow page = window.page();
+        if (grid.scrollbar() != null) addScrollbar(grid, area, window, primitives);
+        double strideX = grid.cellWidth() + grid.gap(), strideY = grid.cellHeight() + grid.gap();
         for (int index = page.from(); index < page.to(); index++) {
             DisplayEntry entry = window.rows().get(index);
             if (!entry.allowed(player)) continue;
             int slot = index - page.from();
-            double x = grid.bounds().x() + grid.column(slot) * (grid.cellWidth() + grid.gap());
-            double y = grid.bounds().y() + grid.row(slot) * (grid.cellHeight() + grid.gap());
+            double x = grid.bounds().x() + grid.column(slot) * strideX;
+            double y = grid.bounds().y() + grid.row(slot) * strideY;
             var tags = TagResolver.builder().resolver(common).resolver(Placeholder.unparsed("entry_id", entry.id()));
             entry.values().forEach((key, value) -> tags.resolver(Placeholder.unparsed("entry_" + key, String.valueOf(value))));
             TagResolver resolved = tags.build();
             for (Node node : grid.template()) {
                 Rect r = node.bounds();
                 add(player, node, "entry/" + area + "/" + entry.id().length() + ":" + entry.id() + "/" + node.id(),
-                        new Rect(x + r.x(), y + r.y(), r.width(), r.height()), entry, resolved, area, windows, variables, primitives, targets);
+                        new Rect(x + r.x(), y + r.y(), r.width(), r.height()), entry, resolved, area, areaPermission, windows, variables, primitives, targets);
             }
         }
+    }
+
+    /**
+     * Emits a passive scrollbar without creating a hit target or offscreen item.
+     * @param grid compiled viewport
+     * @param area stable area identifier
+     * @param window authorized resolved window
+     * @param primitives render output
+     */
+    private static void addScrollbar(Grid grid, String area, DisplayAreaState.Window window, Map<String, Primitive> primitives) {
+        Scrollbar bar = grid.scrollbar();
+        Rect bounds = grid.bounds();
+        boolean horizontal = grid.navigation() == GridNavigation.SCROLL_COLUMNS;
+        Rect track = horizontal ? new Rect(bounds.x(), bounds.y() + bounds.height() - bar.size(), bounds.width(), bar.size())
+                : new Rect(bounds.x() + bounds.width() - bar.size(), bounds.y(), bar.size(), bounds.height());
+        PageWindow.Thumb thumb = window.page().thumb(window.rows().size(), grid.pageSize(), horizontal ? track.width() : track.height(), bar.minThumb());
+        Rect thumbBounds = horizontal ? new Rect(track.x() + thumb.offset(), track.y(), thumb.length(), track.height())
+                : new Rect(track.x(), track.y() + thumb.offset(), track.width(), thumb.length());
+        addScrollbarBlock("scroll/" + area + "/track", track, bar.track(), bar.layer(), primitives);
+        addScrollbarBlock("scroll/" + area + "/thumb", thumbBounds, bar.thumb(), bar.layer() + 1, primitives);
+    }
+
+    /**
+     * Emits one stable, non-interactive scrollbar block.
+     * @param key render identity
+     * @param bounds resolved rectangle
+     * @param material canonical block state
+     * @param layer depth
+     * @param primitives output map
+     */
+    private static void addScrollbarBlock(String key, Rect bounds, String material, int layer, Map<String, Primitive> primitives) {
+        Node node = new Node("Scrollbar", Kind.PANEL, bounds, layer, List.of(), "", material, "", "", .003,
+                null, null, new Action(ActionType.NONE, "", ""), List.of(), List.of(), MenuEventBindings.empty(), PlaneTransform.identity());
+        primitives.put(key, new Primitive(key, PrimitiveKind.BLOCK, node, bounds, material, "", null, null, PlaneTransform.identity()));
     }
 
     /**
@@ -126,13 +184,15 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param entry optional data entry
      * @param tags safe text bindings
      * @param area component viewport identifier
+     * @param areaPermission live viewport permission
      * @param windows all resolved viewports
      * @param variables current view-local values
      * @param primitives render output
      * @param targets hit-test output
      */
-    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, String area, Map<String, DisplayAreaState.Window> windows, MenuVariables variables,
+    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, String area, String areaPermission, Map<String, DisplayAreaState.Window> windows, MenuVariables variables,
                             Map<String, Primitive> primitives, List<Target> targets) {
+        PlaneTransform transform = node.transform().shifted(rect.x() - node.bounds().x(), rect.y() - node.bounds().y());
         Action action = node.action();
         String actionArea = action.area().isEmpty() ? area : action.area();
         var window = windows.get(actionArea);
@@ -153,23 +213,25 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
             case SET_VIEW -> window != null;
             default -> true;
         };
-        if (interactive) {
-            targets.add(new Target(key, rect, node.layer(), bind(action, entry, area), node.permissions(), node.interactionPermission(),
-                    entry == null ? "" : entry.permission(), entry == null ? "" : entry.bypassPermission(), node.visibility(), node.requirements(), values));
+        if (node.kind() == Kind.BUTTON) {
+            List<String> permissions = new ArrayList<>(node.permissions());
+            if (!areaPermission.isEmpty()) permissions.add(areaPermission);
+            targets.add(new Target(key, rect, node.layer(), interactive ? bind(action, entry, area) : new Action(ActionType.NONE, "", ""), permissions, node.interactionPermission(),
+                    entry == null ? "" : entry.permission(), entry == null ? "" : entry.bypassPermission(), node.visibility(), node.requirements(), values, interactive, node.events(), transform));
         }
         if (!node.blockData().isBlank()) {
             String block = !interactive && node.kind() == Kind.BUTTON && !node.disabledBlockData().isBlank() ? node.disabledBlockData() : node.blockData();
             primitives.put(key + "/block", new Primitive(key, PrimitiveKind.BLOCK, node, rect, block,
-                    interactive ? node.hoverBlockData() : "", null, null));
+                    interactive ? node.hoverBlockData() : "", null, null, transform));
         }
         if (node.text() != null) {
             Component text = MiniMessage.miniMessage().deserialize(node.text().text(), tags);
-            primitives.put(key + "/text", new Primitive(key, PrimitiveKind.TEXT, node, rect, "", "", text, null));
+            primitives.put(key + "/text", new Primitive(key, PrimitiveKind.TEXT, node, rect, "", "", text, null, transform));
         }
         if (node.item() != null) {
             ItemStack item = node.item().fromEntry() && entry != null ? entry.item() : null;
             if (item == null || item.isEmpty()) item = new ItemStack(node.item().material());
-            primitives.put(key + "/item", new Primitive(key, PrimitiveKind.ITEM, node, rect, "", "", null, item));
+            primitives.put(key + "/item", new Primitive(key, PrimitiveKind.ITEM, node, rect, "", "", null, item, transform));
         }
     }
 
@@ -236,7 +298,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @return topmost target, or null
      */
     public Target target(double x, double y) {
-        for (Target target : targets) if (target.bounds().contains(x, y)) return target;
+        for (Target target : targets) if (target.transform().contains(target.bounds(), x, y)) return target;
         return null;
     }
 
@@ -245,7 +307,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
 
     /** One independently diffable display entity. */
     public record Primitive(String component, PrimitiveKind kind, Node node, Rect bounds, String block,
-                            String hoverBlock, Component text, ItemStack item) {
+                            String hoverBlock, Component text, ItemStack item, PlaneTransform transform) {
         /**
          * Takes a defensive copy of mutable item state.
          * @param component component key
@@ -256,6 +318,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
          * @param hoverBlock optional hovered block state
          * @param text resolved text
          * @param item optional item model
+         * @param transform resolved absolute plane transform
          */
         public Primitive { item = item == null ? null : item.clone(); }
 
@@ -266,7 +329,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
 
     /** A server-owned actionable hit rectangle. */
     public record Target(String key, Rect bounds, int layer, Action action, List<String> permissions, String interactionPermission, String entryPermission,
-                         String entryBypassPermission, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, Map<String, ?> values) {
+                         String entryBypassPermission, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, Map<String, ?> values, boolean interactive, MenuEventBindings events, PlaneTransform transform) {
         /**
          * Freezes permissions used by the hit target.
          * @param key stable component key
@@ -280,13 +343,20 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
          * @param visibility visibility predicates
          * @param requirements interaction predicates
          * @param values immutable entry snapshot
+         * @param interactive whether this rendered target is enabled
+         * @param events trusted component notification bindings
+         * @param transform resolved absolute hit geometry
          */
         public Target {
             permissions = List.copyOf(permissions);
             visibility = List.copyOf(visibility);
             requirements = List.copyOf(requirements);
             values = Map.copyOf(values);
+            Objects.requireNonNull(events);
         }
+
+        /** @return actual transformed center of the target */
+        public PlaneTransform.Point center() { return transform.apply(bounds.x() + bounds.width() * .5, bounds.y() + bounds.height() * .5); }
 
         /**
          * Rechecks both component and entry permissions at interaction time.
@@ -294,7 +364,16 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
          * @return whether the target may execute
          */
         public boolean allowed(Player player) {
-            return matches(visibility, values) && matches(requirements, values) && allowedAll(player, permissions) && DisplayFrame.allowed(player, interactionPermission) && (DisplayFrame.allowed(player, entryPermission)
+            return interactive && visible(player) && matches(requirements, values) && DisplayFrame.allowed(player, interactionPermission);
+        }
+
+        /**
+         * Rechecks visibility without authorizing the business action.
+         * @param player viewer
+         * @return whether the component remains visible to the viewer
+         */
+        public boolean visible(Player player) {
+            return matches(visibility, values) && allowedAll(player, permissions) && (DisplayFrame.allowed(player, entryPermission)
                     || !entryBypassPermission.isEmpty() && player.hasPermission(entryBypassPermission));
         }
     }
