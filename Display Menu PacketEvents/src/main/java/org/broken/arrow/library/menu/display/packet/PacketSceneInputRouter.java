@@ -13,6 +13,7 @@ import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPl
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerBlockPlacement;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientUseItem;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerCamera;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSystemChatMessage;
 import org.broken.arrow.library.menu.display.DisplayMenuDefinition;
 import org.broken.arrow.library.menu.display.DisplayRenderBackend.SceneInput;
 
@@ -104,7 +105,10 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
         } else if (type == PacketType.Play.Client.PLAYER_DIGGING) {
             var digging = new WrapperPlayClientPlayerDigging(event);
             var action = digging.getAction();
-            if (action == DiggingAction.SWAP_ITEM_WITH_OFFHAND && state.closeOnSwap) state.requestClose();
+            if (action == DiggingAction.SWAP_ITEM_WITH_OFFHAND) {
+                if (state.closeOnSwap) state.requestClose();
+                else state.requestBack();
+            }
             else if (action == DiggingAction.START_DIGGING && state.leftClick) state.requestSelect();
             if (action == DiggingAction.START_DIGGING || action == DiggingAction.FINISHED_DIGGING || action == DiggingAction.CANCELLED_DIGGING)
                 state.acknowledge(digging.getSequence());
@@ -133,20 +137,31 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
     }
 
     /**
-     * Notices a camera replacement by the server or another plugin without overriding it on cleanup.
+     * Observes external camera replacement and filters explicitly disabled transient overlays.
      * @param event outgoing packet
      */
     @Override
     public void onPacketSend(PacketSendEvent event) {
-        if (event.getPacketType() != PacketType.Play.Server.CAMERA || event.isCancelled()) return;
+        if (event.isCancelled()) return;
+        var type = event.getPacketType();
+        if (type != PacketType.Play.Server.CAMERA && type != PacketType.Play.Server.ACTION_BAR
+                && type != PacketType.Play.Server.SYSTEM_CHAT_MESSAGE) return;
         UUID uuid = event.getUser().getUUID();
         if (uuid == null) return;
         InputState state = viewers.get(uuid);
-        if (state != null && new WrapperPlayServerCamera(event).getCameraId() != state.cameraId) state.supersede();
+        if (state == null) return;
+        if (type == PacketType.Play.Server.CAMERA) {
+            if (new WrapperPlayServerCamera(event).getCameraId() != state.cameraId) state.supersede();
+        } else if (state.hideActionBar && (type == PacketType.Play.Server.ACTION_BAR
+                || new WrapperPlayServerSystemChatMessage(event).isOverlay())) {
+            // Action bars are transient; never suppress ordinary chat or replay stale messages.
+            event.setCancelled(true);
+        }
     }
 
     /** One synchronized mailbox; held direction plus coalesced edge-triggered actions. */
     static final class InputState {
+        private final boolean hideActionBar;
         private final boolean closeOnSwap;
         private final boolean leftClick;
         private final boolean confirmWithJump;
@@ -169,6 +184,7 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
         private boolean shift;
         private boolean select;
         private boolean close;
+        private boolean back;
         private boolean superseded;
         private int pendingSequence = -1;
 
@@ -178,6 +194,7 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
          * @param heldSlot initial client slot
          */
         private InputState(DisplayMenuDefinition definition, int cameraId, int heldSlot) {
+            this.hideActionBar = definition.hideActionBar();
             this.mouse = definition.camera().mouse();
             this.rotation = new MouseRotation(mouse.maxDelta());
             this.width = definition.canvas().logicalWidth();
@@ -255,12 +272,16 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
             if (mouse.scrollPages() && difference != 0 && !select) pageDelta = Integer.signum(difference);
         }
 
-        /** Clears queued view-specific gestures after a compatible menu transition. */
+        /** Clears queued view gestures while preserving the physical held-key and rotation state. */
         synchronized void resetGestures() {
             dx = dy = clickX = clickY = 0;
-            horizontal = vertical = pageDelta = 0;
+            pageDelta = 0;
             select = false;
+            back = false;
         }
+
+        /** Queues one back gesture for the current view without invoking Bukkit on the network thread. */
+        synchronized void requestBack() { back = true; }
 
         /** Requests a close without executing Bukkit code on the network thread. */
         synchronized void requestClose() { close = true; }
@@ -286,13 +307,14 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
 
         /** @return current directions and one-shot action flags */
         synchronized SceneInput poll() {
-            if (horizontal == 0 && vertical == 0 && !select && !close && dx == 0 && dy == 0 && pageDelta == 0) return SceneInput.NONE;
+            if (horizontal == 0 && vertical == 0 && !select && !close && !back && dx == 0 && dy == 0 && pageDelta == 0) return SceneInput.NONE;
             // A click is evaluated at the motion preceding it, not at a later cursor position.
-            var result = new SceneInput(horizontal, vertical, select, close, select ? clickX : dx, select ? clickY : dy,
+            var result = new SceneInput(horizontal, vertical, select, close, back, select ? clickX : dx, select ? clickY : dy,
                     select ? 0 : pageDelta);
             if (!select) { dx = dy = 0; }
             select = false;
             close = false;
+            back = false;
             pageDelta = 0;
             return result;
         }

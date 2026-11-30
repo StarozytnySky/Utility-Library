@@ -44,6 +44,17 @@ public record DisplayCameraDefinition(Mode mode, double distance, double vertica
                 Material.WHITE_CONCRETE, 8, .035, true, 120, DisplayMouseDefinition.defaults());
     }
 
+    /**
+     * Selects an alternate camera/input strategy without changing visual settings.
+     * @param replacement replacement camera mode
+     * @param cursorMode replacement cursor mode
+     * @return immutable alternate settings
+     */
+    public DisplayCameraDefinition withMode(Mode replacement, DisplayMouseDefinition.Mode cursorMode) {
+        return new DisplayCameraDefinition(replacement, distance, verticalOffset, enclosureRadius, background,
+                cursorBlock, cursorSize, cursorSpeed, confirmWithJump, timeoutSeconds, mouse.withMode(cursorMode));
+    }
+
     /** @return whether this definition requests a detached camera */
     public boolean detached() { return mode == Mode.VIRTUAL_SCENE; }
 

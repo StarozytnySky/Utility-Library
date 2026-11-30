@@ -45,7 +45,7 @@ public final class DisplayMenuYaml {
      * @return compiled definition
      */
     public static DisplayMenuDefinition compile(String id, ConfigurationSection root) {
-        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector");
+        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key");
         ConfigurationSection c = section(root, "Canvas");
         keys(c, "Width", "Height", "World_Width", "World_Height", "Distance", "Layer_Step", "View_Range", "Block_Light", "Sky_Light");
         Canvas canvas = new Canvas(integer(c, "Width", 1000), integer(c, "Height", 700),
@@ -70,8 +70,24 @@ public final class DisplayMenuYaml {
             keys(debug, "Log_Open_Result");
             logOpenResult = bool(debug, "Log_Open_Result", false);
         }
+        List<DisplayFallback> fallback = new ArrayList<>();
+        if (root.contains("Fallback")) {
+            ConfigurationSection settings = section(root, "Fallback");
+            keys(settings, "Strategies");
+            Object raw = settings.get("Strategies");
+            if (!(raw instanceof List<?> list) || list.stream().anyMatch(value -> !(value instanceof String)))
+                throw invalid(settings, "Strategies", "expected list of strategy names");
+            for (String value : settings.getStringList("Strategies"))
+                fallback.add(DisplayFallback.valueOf(value.toUpperCase(Locale.ROOT)));
+        }
+        boolean hideActionBar = false;
+        if (root.contains("HUD")) {
+            ConfigurationSection hud = section(root, "HUD");
+            keys(hud, "Hide_Action_Bar");
+            hideActionBar = bool(hud, "Hide_Action_Bar", false);
+        }
         return new DisplayMenuDefinition(id, bool(root, "Enabled", false), string(root, "Permission", ""), canvas, input,
-                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false));
+                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hideActionBar, string(root, "Back_Action_Key", ""));
     }
 
     /**
@@ -99,11 +115,13 @@ public final class DisplayMenuYaml {
     private static DisplayMouseDefinition mouse(ConfigurationSection camera) {
         if (!camera.contains("Cursor")) return DisplayMouseDefinition.defaults();
         var c = section(camera, "Cursor");
-        keys(c, "Mode", "Sensitivity_X", "Sensitivity_Y", "Invert_X", "Invert_Y", "Recenter", "Pitch_Threshold", "Max_Delta", "Scroll_Pages", "Style", "Text");
+        keys(c, "Mode", "Sensitivity_X", "Sensitivity_Y", "Invert_X", "Invert_Y", "Recenter", "Pitch_Threshold", "Max_Delta", "Scroll_Pages", "Style", "Text", "Start_X", "Start_Y", "Offset_X", "Offset_Y", "Interpolation_Ticks");
         return new DisplayMouseDefinition(enumeration(c, "Mode", DisplayMouseDefinition.Mode.class, DisplayMouseDefinition.Mode.KEYBOARD),
                 number(c, "Sensitivity_X", 10), number(c, "Sensitivity_Y", 10), bool(c, "Invert_X", false), bool(c, "Invert_Y", false),
                 bool(c, "Recenter", true), number(c, "Pitch_Threshold", 70), number(c, "Max_Delta", 90), bool(c, "Scroll_Pages", false),
-                enumeration(c, "Style", DisplayMouseDefinition.Style.class, DisplayMouseDefinition.Style.BLOCK), string(c, "Text", "<white>+"));
+                enumeration(c, "Style", DisplayMouseDefinition.Style.class, DisplayMouseDefinition.Style.BLOCK), string(c, "Text", "<white>+"),
+                number(c, "Start_X", .5), number(c, "Start_Y", .5), number(c, "Offset_X", 0), number(c, "Offset_Y", 0),
+                integer(c, "Interpolation_Ticks", 0));
     }
 
     /**

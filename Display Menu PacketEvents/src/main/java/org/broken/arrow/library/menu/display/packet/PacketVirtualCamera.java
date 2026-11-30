@@ -86,7 +86,9 @@ final class PacketVirtualCamera implements AutoCloseable {
         wall(-r, -r, -r, diameter, .25, diameter);
         wall(-r, r - .25, -r, diameter, .25, diameter);
         cursor = createCursor();
-        positionCursor(geometry.canvasWidth() * .5, geometry.canvasHeight() * .5);
+        var settings = definition.camera().mouse();
+        positionCursor(Math.min(geometry.canvasWidth() * settings.startX(), Math.nextDown((double) geometry.canvasWidth())),
+                Math.min(geometry.canvasHeight() * settings.startY(), Math.nextDown((double) geometry.canvasHeight())));
         spawn(cursor, cursorOrigin);
         TextDisplay camera = origin.getWorld().createEntity(origin, TextDisplay.class);
         handles.add(camera);
@@ -191,6 +193,8 @@ final class PacketVirtualCamera implements AutoCloseable {
      */
     private void positionCursor(double x, double y) {
         double size = definition.camera().cursorSize();
+        x += definition.camera().mouse().offsetX();
+        y += definition.camera().mouse().offsetY();
         // Keep the cursor in front of every configured component, including scaled item models.
         double depth = definition.camera().distance() * .45;
         // Perspective changes apparent screen coordinates at different depths. Project toward the camera
@@ -214,6 +218,9 @@ final class PacketVirtualCamera implements AutoCloseable {
      */
     void cursor(double x, double y) {
         if (closed || cursor == null) return;
+        int duration = definition.camera().mouse().interpolationTicks();
+        cursor.setInterpolationDuration(duration);
+        cursor.setInterpolationDelay(0);
         positionCursor(x, y);
         metadata(cursor);
     }
@@ -262,44 +269,65 @@ final class PacketVirtualCamera implements AutoCloseable {
         return viewer.isOnline() && PacketEvents.getAPI() != null && !PacketEvents.getAPI().isTerminated();
     }
 
-    /** Restores the local player camera before removing the visual enclosure, unless externally replaced. */
+    /** Restores each client subsystem independently before releasing all scene handles. */
     @Override
     public void close() {
         if (closed) return;
         closed = true;
+        RuntimeException failure = null;
         try {
-            if (mountAttached && transportReady()) {
-                PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerSetPassengers(mount.getEntityId(), new int[0]));
-                Location body = viewer.getLocation();
-                PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
-                        new WrapperPlayServerPlayerRotation(body.getYaw(), false, body.getPitch(), false));
-            }
-            if (cameraSent && transportReady()) {
-                if (input == null || !input.superseded())
-                    PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerCamera(viewer.getEntityId()));
-                acknowledgePredictions();
-                // The client may have predicted an item use or a hotbar change; send live server state.
-                PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
-                        new WrapperPlayServerHeldItemChange(viewer.getInventory().getHeldItemSlot()));
-                viewer.updateInventory();
+            if (transportReady()) {
+                // Always attempt camera restoration even if passenger detachment or another packet fails.
+                if (mountAttached) {
+                    failure = cleanupStep(failure, () -> PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                            new WrapperPlayServerSetPassengers(mount.getEntityId(), new int[0])));
+                    failure = cleanupStep(failure, () -> {
+                        Location body = viewer.getLocation();
+                        PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                                new WrapperPlayServerPlayerRotation(body.getYaw(), false, body.getPitch(), false));
+                    });
+                }
+                if (cameraSent && (input == null || !input.superseded())) {
+                    failure = cleanupStep(failure, () -> PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                            new WrapperPlayServerCamera(viewer.getEntityId())));
+                }
+                if (input != null) failure = cleanupStep(failure, this::acknowledgePredictions);
+                if (cameraSent || mountAttached || input != null) {
+                    failure = cleanupStep(failure, () -> PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                            new WrapperPlayServerHeldItemChange(viewer.getInventory().getHeldItemSlot())));
+                    failure = cleanupStep(failure, viewer::updateInventory);
+                }
+                if (!handles.isEmpty()) failure = cleanupStep(failure, () -> PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                        new WrapperPlayServerDestroyEntities(handles.stream().mapToInt(Entity::getEntityId).toArray())));
+            } else if (viewer.isOnline() && (cameraSent || mountAttached || !handles.isEmpty())) {
+                failure = new IllegalStateException("Display transport unavailable during client restoration");
             }
         } finally {
             try {
-                if (input != null) router.detach(viewer.getUniqueId(), input);
+                if (input != null) failure = cleanupStep(failure, () -> router.detach(viewer.getUniqueId(), input));
             } finally {
-                try {
-                    if (!handles.isEmpty() && transportReady()) {
-                        PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerDestroyEntities(
-                                handles.stream().mapToInt(Entity::getEntityId).toArray()));
-                    }
-                } finally {
-                    handles.clear();
-                    cursor = null;
-                    mount = null;
-                    input = null;
-                }
+                handles.clear();
+                cursor = null;
+                mount = null;
+                input = null;
             }
         }
+        if (failure != null) throw failure;
+    }
+
+    /**
+     * Attempts every cleanup step while retaining previous failures for diagnostics.
+     * @param previous accumulated failure, or null
+     * @param action independent cleanup step
+     * @return accumulated failure, or null if every step has succeeded
+     */
+    private static RuntimeException cleanupStep(RuntimeException previous, Runnable action) {
+        try { action.run(); }
+        catch (RuntimeException | LinkageError failure) {
+            if (previous == null) return new IllegalStateException("Display scene restoration failed", failure);
+            if (previous != failure) previous.addSuppressed(failure);
+        }
+        return previous;
     }
 
     /**

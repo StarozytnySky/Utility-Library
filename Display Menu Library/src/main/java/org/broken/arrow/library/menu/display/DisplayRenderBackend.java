@@ -26,12 +26,13 @@ public interface DisplayRenderBackend {
      * @param vertical vertical movement direction (-1, 0, 1)
      * @param select pending selection edge
      * @param close pending closure edge
+     * @param back pending back-navigation edge
      * @param dx logical horizontal mouse motion
      * @param dy logical vertical mouse motion
      * @param pageDelta bounded slot-change page direction
      */
-    record SceneInput(int horizontal, int vertical, boolean select, boolean close, double dx, double dy, int pageDelta) {
-        public static final SceneInput NONE = new SceneInput(0, 0, false, false, 0, 0, 0);
+    record SceneInput(int horizontal, int vertical, boolean select, boolean close, boolean back, double dx, double dy, int pageDelta) {
+        public static final SceneInput NONE = new SceneInput(0, 0, false, false, false, 0, 0, 0);
     }
 
     /** A session-owned render surface, accessed only on the server thread. */

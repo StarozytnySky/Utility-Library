@@ -102,6 +102,53 @@ final class DisplayMenuYamlTest {
         assertTrue(definition.requireClientDetector());
     }
 
+    /**
+     * Compiles ordered alternate strategies and optional detached HUD behavior.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesFallbackAndHud() throws InvalidConfigurationException {
+        var definition = compile(VALID + "Fallback:\n  Strategies: [KEYBOARD_SCENE, PLAYER_VIEW]\nHUD:\n  Hide_Action_Bar: true\n");
+        assertEquals(java.util.List.of(DisplayFallback.KEYBOARD_SCENE, DisplayFallback.PLAYER_VIEW), definition.fallback());
+        assertTrue(definition.hideActionBar());
+        assertFalse(DisplayOpenResult.BEDROCK_CLIENT.retryable());
+        assertFalse(DisplayOpenResult.PERMISSION_DENIED.retryable());
+        assertFalse(DisplayOpenResult.CLEANUP_FAILED.retryable());
+        assertTrue(DisplayOpenResult.RENDER_FAILED.retryable());
+    }
+
+    /** Rejects duplicate or unknown strategy names before opening a scene. */
+    @Test
+    void rejectsInvalidFallback() {
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Fallback:\n  Strategies: [PLAYER_VIEW, PLAYER_VIEW]\n"));
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Fallback:\n  Strategies: [UNKNOWN]\n"));
+    }
+
+    /**
+     * Compiles optional cursor anchoring and interpolation without changing the hit-test coordinates.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesCursorPosition() throws InvalidConfigurationException {
+        var definition = compile(VALID + "Camera:\n  Cursor:\n    Start_X: 0.25\n    Start_Y: 0.75\n    Offset_X: -2\n    Interpolation_Ticks: 1\n");
+        assertEquals(.25, definition.camera().mouse().startX());
+        assertEquals(.75, definition.camera().mouse().startY());
+        assertEquals(-2, definition.camera().mouse().offsetX());
+        assertEquals(1, definition.camera().mouse().interpolationTicks());
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Camera:\n  Cursor:\n    Start_X: 2\n"));
+    }
+
+    /**
+     * Compiles the view-specific back action and rejects an ambiguous swap-hand gesture.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesBackAction() throws InvalidConfigurationException {
+        assertEquals("test:back", compile(VALID.replace("Select: LEFT_CLICK", "Select: LEFT_CLICK\n  Close: SNEAK")
+                + "Back_Action_Key: 'test:back'\n").backActionKey());
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Back_Action_Key: 'test:back'\n"));
+    }
+
     /** Rejects the virtual mount when its ninth scene entity exceeds the budget. */
     @Test
     void rejectsMouseBudgetOverflow() {

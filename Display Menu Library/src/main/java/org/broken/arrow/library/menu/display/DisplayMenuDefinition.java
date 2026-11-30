@@ -13,7 +13,8 @@ import java.util.Set;
 /** Immutable compiled display menu; coordinates are logical pixels, not inventory slots. */
 public record DisplayMenuDefinition(String id, boolean enabled, String permission, Canvas canvas,
                                     Input input, List<Node> components, Grid grid, int maxEntities,
-                                    DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector) {
+                                    DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector,
+                                    List<DisplayFallback> fallback, boolean hideActionBar, String backActionKey) {
     /**
      * Validates the definition and its worst-case visible entity budget.
      * @param id menu identifier
@@ -27,6 +28,9 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param camera optional detached camera settings
      * @param logOpenResult whether to log open outcomes
      * @param requireClientDetector fail closed if a Bedrock-capable bridge cannot classify the viewer
+     * @param fallback ordered alternate display strategies
+     * @param hideActionBar suppress transient action bars while detached
+     * @param backActionKey optional trusted back action invoked by the swap-hand gesture
      */
     public DisplayMenuDefinition {
         if (id == null || id.isBlank() || maxEntities < 1 || maxEntities > 512)
@@ -35,6 +39,11 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         Objects.requireNonNull(canvas);
         Objects.requireNonNull(input);
         Objects.requireNonNull(camera);
+        Objects.requireNonNull(backActionKey);
+        if (!backActionKey.isEmpty() && input.close() == Close.SWAP_HAND)
+            throw new IllegalArgumentException("Back action conflicts with the swap-hand close gesture");
+        fallback = List.copyOf(fallback);
+        if (new HashSet<>(fallback).size() != fallback.size()) throw new IllegalArgumentException("Duplicate fallback strategy");
         if (camera.detached() && (camera.distance() <= canvas.layerStep() * 130
                 || Math.max(canvas.width(), canvas.height()) * .5 + 2 >= camera.enclosureRadius()))
             throw new IllegalArgumentException("Canvas does not fit the detached scene");
@@ -46,6 +55,16 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             count += (long) grid.pageSize() * grid.template().stream().mapToLong(Node::primitiveCount).sum();
         }
         if (count > maxEntities) throw new IllegalArgumentException("Menu " + id + " exceeds entity budget: " + count + "/" + maxEntities);
+    }
+
+    /**
+     * Creates an alternate immutable view definition without altering the registered YAML template.
+     * @param replacement replacement camera configuration
+     * @return definition for a single alternate attempt
+     */
+    public DisplayMenuDefinition withCamera(DisplayCameraDefinition replacement) {
+        return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
+                replacement, logOpenResult, requireClientDetector, List.of(), hideActionBar, backActionKey);
     }
 
     /**

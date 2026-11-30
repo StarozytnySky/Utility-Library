@@ -2,6 +2,10 @@ package org.broken.arrow.library.menu.core;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -26,6 +30,7 @@ public final class CoreSmoke {
         cursor();
         mouse();
         sessions();
+        isolatedClassloader();
         actions();
         System.out.println("Core checks passed: " + checks);
     }
@@ -127,22 +132,75 @@ public final class CoreSmoke {
         check(!registry.close(viewer, first));
         check(registry.close(viewer, second) && disposed.size() == 3);
         AtomicInteger closures = new AtomicInteger();
-        SessionCoordinator coordinator = new SessionCoordinator();
-        var a = coordinator.claim(viewer, closures::incrementAndGet);
-        var b = coordinator.claim(viewer, closures::incrementAndGet);
-        coordinator.release(a);
-        var c = coordinator.claim(viewer, closures::incrementAndGet);
-        check(closures.get() == 2);
-        coordinator.release(b);
-        coordinator.release(c);
-        coordinator.claim(viewer, closures::incrementAndGet);
-        check(closures.get() == 2);
+        SessionCoordinator firstOwner = new SessionCoordinator();
+        SessionCoordinator secondOwner = new SessionCoordinator();
+        var peers = List.of(firstOwner.endpoint(), secondOwner.endpoint());
+        AtomicReference<SessionCoordinator.Lease> firstLease = new AtomicReference<>();
+        var a = firstOwner.claim(viewer, () -> {
+            closures.incrementAndGet();
+            firstOwner.release(firstLease.get());
+        }, peers);
+        firstLease.set(a);
+        // A reservation cannot be evicted until its backend is ready.
+        try { secondOwner.claim(viewer, () -> {}, peers); throw new AssertionError("Expected busy lease"); }
+        catch (IllegalStateException expected) { check(secondOwner.endpoint().isEmpty()); }
+        a.activate();
+        var b = secondOwner.claim(viewer, () -> {}, peers);
+        check(closures.get() == 1 && firstOwner.endpoint().isEmpty() && secondOwner.endpoint().get(viewer) == b);
+        firstOwner.release(a);
+        check(secondOwner.endpoint().get(viewer) == b);
+        b.activate();
+        // An owner that fails to release its lease is not silently displaced.
+        try { firstOwner.claim(viewer, () -> {}, peers); throw new AssertionError("Expected unresolved owner"); }
+        catch (IllegalStateException expected) { check(firstOwner.endpoint().isEmpty() && secondOwner.endpoint().get(viewer) == b); }
+        secondOwner.release(b);
+        var failed = new AtomicReference<SessionCoordinator.Lease>();
+        failed.set(firstOwner.claim(viewer, () -> {
+            failed.get().fail(new IllegalStateException("test cleanup"));
+            firstOwner.release(failed.get());
+        }, peers));
+        failed.get().activate();
+        try { secondOwner.claim(viewer, () -> {}, peers); throw new AssertionError("Expected cleanup failure"); }
+        catch (IllegalStateException expected) { check(secondOwner.endpoint().isEmpty() && firstOwner.endpoint().isEmpty()); }
+        var independent = firstOwner.claim(UUID.randomUUID(), () -> {}, peers);
+        var next = secondOwner.claim(viewer, () -> {}, peers);
+        check(firstOwner.endpoint().size() == 1 && secondOwner.endpoint().get(viewer) == next);
+        firstOwner.release(independent);
+        secondOwner.release(next);
         AtomicInteger attempts = new AtomicInteger();
         SessionRegistry<Object> failing = new SessionRegistry<>(ignored -> { attempts.incrementAndGet(); throw new IllegalStateException("test"); });
         failing.replace(viewer, first);
         failing.replace(UUID.randomUUID(), second);
         try { failing.closeAll(); throw new AssertionError("Expected cleanup failure"); }
         catch (IllegalStateException expected) { check(failing.size() == 0 && attempts.get() == 2 && expected.getSuppressed().length == 1); }
+    }
+
+    /** Verifies the JDK-only endpoint through a genuinely isolated library classloader. */
+    private static void isolatedClassloader() {
+        URL location = SessionCoordinator.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{location}, ClassLoader.getPlatformClassLoader())) {
+            Class<?> type = loader.loadClass(SessionCoordinator.class.getName());
+            check(type != SessionCoordinator.class);
+            Object foreign = type.getConstructor().newInstance();
+            Map<?, ?> endpoint = (Map<?, ?>) type.getMethod("endpoint").invoke(foreign);
+            UUID viewer = UUID.randomUUID();
+            var foreignLease = new AtomicReference<Object>();
+            Runnable close = () -> {
+                try { type.getMethod("release", foreignLease.get().getClass()).invoke(foreign, foreignLease.get()); }
+                catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+            };
+            Object lease = type.getMethod("claim", UUID.class, Runnable.class, Iterable.class)
+                    .invoke(foreign, viewer, close, List.of(endpoint));
+            foreignLease.set(lease);
+            lease.getClass().getMethod("activate").invoke(lease);
+            SessionCoordinator local = new SessionCoordinator();
+            var next = local.claim(viewer, () -> {}, List.of(endpoint, local.endpoint()));
+            check(endpoint.isEmpty() && local.endpoint().get(viewer) == next);
+            local.release(next);
+            check(local.endpoint().isEmpty());
+        } catch (ReflectiveOperationException | java.io.IOException failure) {
+            throw new AssertionError("Isolated lease endpoint test failed", failure);
+        }
     }
 
     /** Verifies that only explicitly registered actions may execute. */
