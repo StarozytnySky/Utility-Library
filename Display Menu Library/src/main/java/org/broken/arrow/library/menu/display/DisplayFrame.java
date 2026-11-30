@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.broken.arrow.library.menu.core.MenuData;
+import org.broken.arrow.library.menu.core.MenuVariables;
 
 /** A compiled visible page containing independent render and hit-test trees. */
 public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, Map<String, Primitive> primitives, List<Target> targets) {
@@ -43,9 +44,10 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param requestedPage requested page number
      * @param view active named data view
      * @param areas independent authorized data-area snapshots
+     * @param variables current view-local values
      * @return render frame
      */
-    public static DisplayFrame compile(Player player, DisplayMenuDefinition definition, List<DisplayEntry> entries, int requestedPage, String view, Map<String, DisplayAreaState> areas) {
+    public static DisplayFrame compile(Player player, DisplayMenuDefinition definition, List<DisplayEntry> entries, int requestedPage, String view, Map<String, DisplayAreaState> areas, MenuVariables variables) {
         Grid grid = definition.grid();
         PageWindow page = grid == null ? PageWindow.of(0, 1, requestedPage) : grid.window(entries.size(), requestedPage);
         Map<String, Primitive> primitives = new LinkedHashMap<>();
@@ -69,12 +71,13 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
                     .resolver(Placeholder.unparsed("area_" + id + "_total", Integer.toString(window.rows().size())))
                     .resolver(Placeholder.unparsed("area_" + id + "_view", window.view()));
         }
+        variables.values().forEach((key, value) -> tags.resolver(Placeholder.unparsed("var_" + key, String.valueOf(value))));
         TagResolver common = tags.build();
         for (Node node : definition.components())
-            add(player, node, "static/" + node.id(), node.bounds(), null, common, "main", windows, primitives, targets);
-        if (grid != null) addGrid(player, grid, "main", windows, common, primitives, targets);
+            add(player, node, "static/" + node.id(), node.bounds(), null, common, "main", windows, variables, primitives, targets);
+        if (grid != null) addGrid(player, grid, "main", windows, common, variables, primitives, targets);
         for (var configured : definition.areas().entrySet()) if (windows.containsKey(configured.getKey()))
-            addGrid(player, configured.getValue().grid(), configured.getKey(), windows, common, primitives, targets);
+            addGrid(player, configured.getValue().grid(), configured.getKey(), windows, common, variables, primitives, targets);
         // Reverse declaration order breaks equal-depth ties deterministically.
         Collections.reverse(targets);
         targets.sort(Comparator.comparingInt(Target::layer).reversed());
@@ -89,10 +92,11 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param area data viewport identifier
      * @param windows all resolved viewports
      * @param common safe global bindings
+     * @param variables current view-local values
      * @param primitives render output
      * @param targets hit-test output
      */
-    private static void addGrid(Player player, Grid grid, String area, Map<String, DisplayAreaState.Window> windows, TagResolver common,
+    private static void addGrid(Player player, Grid grid, String area, Map<String, DisplayAreaState.Window> windows, TagResolver common, MenuVariables variables,
                                 Map<String, Primitive> primitives, List<Target> targets) {
         var window = windows.get(area);
         PageWindow page = window.page();
@@ -108,7 +112,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
             for (Node node : grid.template()) {
                 Rect r = node.bounds();
                 add(player, node, "entry/" + area + "/" + entry.id().length() + ":" + entry.id() + "/" + node.id(),
-                        new Rect(x + r.x(), y + r.y(), r.width(), r.height()), entry, resolved, area, windows, primitives, targets);
+                        new Rect(x + r.x(), y + r.y(), r.width(), r.height()), entry, resolved, area, windows, variables, primitives, targets);
             }
         }
     }
@@ -123,16 +127,24 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      * @param tags safe text bindings
      * @param area component viewport identifier
      * @param windows all resolved viewports
+     * @param variables current view-local values
      * @param primitives render output
      * @param targets hit-test output
      */
-    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, String area, Map<String, DisplayAreaState.Window> windows,
+    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, String area, Map<String, DisplayAreaState.Window> windows, MenuVariables variables,
                             Map<String, Primitive> primitives, List<Target> targets) {
         Action action = node.action();
         String actionArea = action.area().isEmpty() ? area : action.area();
         var window = windows.get(actionArea);
         String view = window == null ? "" : window.view();
-        Map<String, ?> values = entry == null ? Map.of("view", view) : entry.values();
+        Map<String, ?> values = Map.of();
+        if (node.kind() == Kind.BUTTON || !node.visibility().isEmpty() || !node.requirements().isEmpty()) {
+            Map<String, Object> context = new LinkedHashMap<>();
+            if (entry != null) context.putAll(entry.values());
+            context.put("view", view);
+            variables.values().forEach((name, value) -> context.put("var_" + name, value));
+            values = context;
+        }
         if (!allowedAll(player, node.permissions()) || !matches(node.visibility(), values)) return;
         boolean interactive = node.kind() == Kind.BUTTON && allowed(player, node.interactionPermission()) && matches(node.requirements(), values) && switch (action.type()) {
             case NONE -> false;
@@ -170,6 +182,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      */
     private static Action bind(Action action, DisplayEntry entry, String area) {
         String value = action.value();
+        if (action.type() == ActionType.SET_VARIABLE || action.type() == ActionType.TOGGLE_VARIABLE) return action;
         if (value.equals("{entry.id}")) {
             if (entry == null) throw new IllegalArgumentException("Entry binding outside a grid");
             value = entry.id();

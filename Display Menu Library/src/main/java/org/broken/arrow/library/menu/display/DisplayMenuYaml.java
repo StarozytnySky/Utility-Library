@@ -2,6 +2,8 @@ package org.broken.arrow.library.menu.display;
 
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
 import org.broken.arrow.library.menu.core.MenuData;
+import org.broken.arrow.library.menu.core.MenuVariables;
+import org.broken.arrow.library.menu.core.MenuRefreshPolicy;
 import org.broken.arrow.library.menu.core.LayoutTree.*;
 import org.broken.arrow.library.menu.display.DisplayComponentTree.Style;
 import org.broken.arrow.library.menu.display.DisplayMenuDefinition.*;
@@ -50,7 +52,7 @@ public final class DisplayMenuYaml {
      * @return compiled definition
      */
     public static DisplayMenuDefinition compile(String id, ConfigurationSection root) {
-        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas");
+        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas", "Variables", "Update");
         root = expandTemplates(root);
         ConfigurationSection c = section(root, "Canvas");
         keys(c, "Width", "Height", "World_Width", "World_Height", "Distance", "Layer_Step", "View_Range", "Block_Light", "Sky_Light");
@@ -93,7 +95,33 @@ public final class DisplayMenuYaml {
         }
         DisplayHudDefinition hud = hud(root);
         return new DisplayMenuDefinition(id, bool(root, "Enabled", false), string(root, "Permission", ""), canvas, input,
-                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""), data(root), areas);
+                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""), data(root), areas, variables(root), refreshPolicy(root));
+    }
+
+    /**
+     * Compiles bounded initial view-local scalar variables.
+     * @param root root menu configuration
+     * @return immutable declarations
+     */
+    private static MenuVariables variables(ConfigurationSection root) {
+        if (!root.contains("Variables")) return MenuVariables.empty();
+        ConfigurationSection section = section(root, "Variables");
+        Map<String, Object> values = new LinkedHashMap<>();
+        for (String key : section.getKeys(false)) values.put(key, MenuData.scalar(section.get(key)));
+        return new MenuVariables(values);
+    }
+
+    /**
+     * Compiles a bounded automatic provider refresh policy.
+     * @param root root menu configuration
+     * @return refresh policy
+     */
+    private static MenuRefreshPolicy refreshPolicy(ConfigurationSection root) {
+        if (!root.contains("Update")) return MenuRefreshPolicy.manual();
+        ConfigurationSection section = section(root, "Update");
+        keys(section, "Mode", "Interval_Ticks");
+        return new MenuRefreshPolicy(enumeration(section, "Mode", MenuRefreshPolicy.Mode.class, MenuRefreshPolicy.Mode.MANUAL),
+                integer(section, "Interval_Ticks", 20));
     }
 
     /**

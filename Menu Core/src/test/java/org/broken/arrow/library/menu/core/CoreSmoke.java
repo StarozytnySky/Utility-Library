@@ -29,6 +29,8 @@ public final class CoreSmoke {
         geometry();
         layouts();
         dataViews();
+        variablesAndRefresh();
+        eventBuffer();
         history();
         cursor();
         mouse();
@@ -37,6 +39,62 @@ public final class CoreSmoke {
         isolatedClassloader();
         actions();
         System.out.println("Core checks passed: " + checks);
+    }
+
+    /** Verifies ordered, bounded observer notifications without retaining a player or scene. */
+    private static void eventBuffer() {
+        UUID viewer = new UUID(0, 1), view = new UUID(0, 2);
+        var opened = new MenuViewEvent(viewer, view, "test", MenuViewEvent.Type.OPEN, "");
+        var focus = new MenuViewEvent(viewer, view, "test", MenuViewEvent.Type.FOCUS_CHANGED, "button");
+        var closed = new MenuViewEvent(viewer, view, "test", MenuViewEvent.Type.CLOSE, "");
+        var buffer = new MenuEventBuffer(2);
+        buffer.add(opened);
+        buffer.add(focus);
+        buffer.add(closed);
+        check(buffer.dropped() == 1);
+        check(buffer.drain().equals(List.of(focus, closed)));
+        check(buffer.drain().isEmpty());
+        check(buffer.dropped() == 1);
+        rejects(() -> new MenuEventBuffer(0));
+    }
+
+    /** Verifies view-local types, automatic refresh timing and stale worker results. */
+    private static void variablesAndRefresh() {
+        var initial = new MenuVariables(Map.of("show", true, "amount", 3, "label", "example", "scale", 1.0));
+        var changed = initial.toggle("show").setLiteral("amount", "5").setLiteral("label", "new");
+        check(initial.values().get("show").equals(true));
+        check(changed.values().get("show").equals(false));
+        check(changed.values().get("amount").equals(5));
+        check(changed.values().get("label").equals("new"));
+        check(changed.set("amount", 5) == changed);
+        check(changed.toggle("show").values().get("show").equals(true));
+        rejects(() -> initial.set("unknown", 1));
+        rejects(() -> initial.set("amount", 2L));
+        rejects(() -> initial.setLiteral("show", "yes"));
+        rejects(() -> initial.toggle("amount"));
+        rejects(() -> initial.setLiteral("scale", "NaN"));
+        rejects(() -> initial.setLiteral("amount", "2147483648"));
+        rejects(() -> new MenuVariables(Map.of("Invalid", true)));
+        rejects(() -> new MenuVariables(Map.of("id", true)));
+        var manual = MenuRefreshPolicy.manual();
+        var interval = new MenuRefreshPolicy(MenuRefreshPolicy.Mode.INTERVAL, 100);
+        var onChange = new MenuRefreshPolicy(MenuRefreshPolicy.Mode.ON_CHANGE, 20);
+        check(!manual.due(100, 20, true));
+        check(!interval.due(99, 100, true));
+        check(interval.due(100, 100, false));
+        check(!onChange.due(100, 20, false));
+        check(!onChange.due(19, 20, true));
+        check(onChange.due(20, 20, true));
+        rejects(() -> new MenuRefreshPolicy(MenuRefreshPolicy.Mode.INTERVAL, 19));
+        rejects(() -> new MenuRefreshPolicy(MenuRefreshPolicy.Mode.ON_CHANGE, 12001));
+        var gate = new SnapshotGate();
+        var first = gate.begin();
+        var latest = gate.begin();
+        check(!gate.consume(first));
+        check(!new SnapshotGate().consume(latest));
+        check(gate.consume(latest));
+        check(!gate.consume(latest));
+        check(!gate.consume(null));
     }
 
     /** Verifies bounded overlay tracking, authoritative restoration and independent mask lifetimes. */

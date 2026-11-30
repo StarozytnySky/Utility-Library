@@ -24,6 +24,8 @@ public record DisplayEntry(String id, String permission, String bypassPermission
         Objects.requireNonNull(permission);
         Objects.requireNonNull(bypassPermission);
         values = MenuData.snapshot(values);
+        if (values.keySet().stream().anyMatch(key -> key.equals("view") || key.startsWith("var_")))
+            throw new IllegalArgumentException("Reserved entry condition field");
     }
 
     /**

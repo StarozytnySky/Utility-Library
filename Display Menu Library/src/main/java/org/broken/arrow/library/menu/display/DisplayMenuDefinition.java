@@ -7,6 +7,8 @@ import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.TextDisplay;
 
 import org.broken.arrow.library.menu.core.MenuData;
+import org.broken.arrow.library.menu.core.MenuVariables;
+import org.broken.arrow.library.menu.core.MenuRefreshPolicy;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -20,7 +22,7 @@ import java.util.Set;
 public record DisplayMenuDefinition(String id, boolean enabled, String permission, Canvas canvas,
                                     Input input, List<Node> components, Grid grid, int maxEntities,
                                     DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector,
-                                    List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey, Data data, Map<String, Area> areas) {
+                                    List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey, Data data, Map<String, Area> areas, MenuVariables variables, MenuRefreshPolicy refreshPolicy) {
     /**
      * Validates the definition and its worst-case visible entity budget.
      * @param id menu identifier
@@ -39,6 +41,8 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param backActionKey optional trusted back action invoked by the swap-hand gesture
      * @param data configured source and named views
      * @param areas optional independently virtualized provider-backed grids
+     * @param variables initial view-local scalar declarations
+     * @param refreshPolicy automatic provider refresh policy
      */
     public DisplayMenuDefinition {
         if (id == null || id.isBlank() || maxEntities < 1 || maxEntities > 512)
@@ -50,6 +54,10 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         Objects.requireNonNull(hud);
         Objects.requireNonNull(backActionKey);
         Objects.requireNonNull(data);
+        Objects.requireNonNull(variables);
+        Objects.requireNonNull(refreshPolicy);
+        if (refreshPolicy.mode() != MenuRefreshPolicy.Mode.MANUAL && data.provider().isEmpty())
+            throw new IllegalArgumentException("Automatic refresh requires a provider");
         areas = Collections.unmodifiableMap(new LinkedHashMap<>(areas));
         if (areas.size() > 8) throw new IllegalArgumentException("Too many data areas");
         if (!backActionKey.isEmpty() && input.close() == Close.SWAP_HAND)
@@ -61,9 +69,11 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             throw new IllegalArgumentException("Canvas does not fit the detached scene");
         components = List.copyOf(components);
         validateNodes(components, canvas.logicalWidth(), canvas.logicalHeight());
+        validateVariables(components, variables);
         long count = camera.entityCount() + components.stream().mapToLong(Node::primitiveCount).sum();
         if (grid != null) {
             validateRect(grid.bounds(), canvas.logicalWidth(), canvas.logicalHeight());
+            validateVariables(grid.template(), variables);
             count += (long) grid.pageSize() * grid.template().stream().mapToLong(Node::primitiveCount).sum();
         }
         for (var entry : areas.entrySet()) {
@@ -71,6 +81,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             Area area = entry.getValue();
             if (!key.matches("[a-z0-9_]{1,32}") || key.equals("main")) throw new IllegalArgumentException("Invalid data area: " + key);
             validateRect(area.grid().bounds(), canvas.logicalWidth(), canvas.logicalHeight());
+            validateVariables(area.grid().template(), variables);
             if (grid != null && overlaps(grid.bounds(), area.grid().bounds())) throw new IllegalArgumentException("Overlapping data grids: " + key);
             for (var other : areas.entrySet()) if (!key.equals(other.getKey()) && overlaps(area.grid().bounds(), other.getValue().grid().bounds()))
                 throw new IllegalArgumentException("Overlapping data grids: " + key + "/" + other.getKey());
@@ -87,7 +98,30 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      */
     public DisplayMenuDefinition withCamera(DisplayCameraDefinition replacement) {
         return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
-                replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey, data, areas);
+                replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey, data, areas, variables, refreshPolicy);
+    }
+
+    /**
+     * Validates every declared variable operation during definition compilation.
+     * @param nodes compiled nodes
+     * @param variables fixed variable schema
+     */
+    private static void validateVariables(List<Node> nodes, MenuVariables variables) {
+        for (Node node : nodes) validateVariableAction(node.action(), variables);
+    }
+
+    /**
+     * Checks one variable action and its bounded sequence children.
+     * @param action compiled action
+     * @param variables fixed variable schema
+     */
+    private static void validateVariableAction(Action action, MenuVariables variables) {
+        if (action.type() == ActionType.SET_VARIABLE) variables.setLiteral(action.key(), action.value());
+        if (action.type() == ActionType.TOGGLE_VARIABLE) {
+            if (!action.value().isEmpty()) throw new IllegalArgumentException("TOGGLE_VARIABLE does not accept a value");
+            variables.toggle(action.key());
+        }
+        for (Action step : action.steps()) validateVariableAction(step, variables);
     }
 
     /**
@@ -228,7 +262,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     /** Initial declarative component types. */
     public enum Kind { PANEL, LABEL, BUTTON, ITEM, BLOCK }
     /** Built-in action types; custom actions must be registered by the owner. */
-    public enum ActionType { NONE, CLOSE, PREV_PAGE, NEXT_PAGE, CUSTOM, SET_VIEW, REFRESH, BACK, SEQUENCE }
+    public enum ActionType { NONE, CLOSE, PREV_PAGE, NEXT_PAGE, CUSTOM, SET_VIEW, REFRESH, BACK, SET_VARIABLE, TOGGLE_VARIABLE, SEQUENCE }
 
     /** Action descriptor with a trusted registry key and one optional value. */
     public record Action(ActionType type, String key, String value, List<Action> steps, String area) {

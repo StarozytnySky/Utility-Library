@@ -339,6 +339,28 @@ final class DisplayMenuYamlTest {
     }
 
     /**
+     * Compiles typed local declarations and a bounded refresh policy.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesViewVariablesAndUpdatePolicy() throws InvalidConfigurationException {
+        var definition = compile(VALID + "Variables: {show: true, amount: 2}\nData: {Provider: 'test:rows'}\nUpdate: {Mode: INTERVAL, Interval_Ticks: 100}\n");
+        assertEquals(true, definition.variables().values().get("show"));
+        assertEquals(2, definition.variables().values().get("amount"));
+        assertTrue(definition.refreshPolicy().due(100, 100, false));
+        assertFalse(definition.refreshPolicy().due(99, 100, true));
+    }
+
+    /** Rejects invalid refresh policies and untyped variable definitions. */
+    @Test
+    void rejectsInvalidVariablesAndRefresh() {
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Update: {Mode: INTERVAL}\n"));
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Variables: {bad: [1, 2]}\n"));
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Update: {Interval_Ticks: 1}\n"));
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID.replace("Type: LABEL", "Type: BUTTON\n    Block: ''\n    Action_Type: TOGGLE_VARIABLE\n    Action_Key: missing").replace("Max_Entities: 1", "Max_Entities: 2")));
+    }
+
+    /**
      * Compiles the provided fixture.
      * @param source YAML document
      * @return compiled definition
