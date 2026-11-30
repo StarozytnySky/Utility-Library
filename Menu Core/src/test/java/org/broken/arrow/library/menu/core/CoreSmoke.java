@@ -24,6 +24,7 @@ public final class CoreSmoke {
         pages();
         geometry();
         cursor();
+        mouse();
         sessions();
         actions();
         System.out.println("Core checks passed: " + checks);
@@ -83,6 +84,30 @@ public final class CoreSmoke {
         rejects(() -> new VirtualCursor(1000, 700, Double.NaN));
     }
 
+    /** Verifies mouse wrap, baseline resets, invalid samples and cursor clamping. */
+    private static void mouse() {
+        MouseRotation tracker = new MouseRotation(90);
+        check(tracker.accept(179, 10).equals(MouseRotation.Delta.ZERO));
+        var motion = tracker.accept(-179, 13);
+        check(near(motion.x(), 2) && near(motion.y(), 3));
+        motion = tracker.accept(179, 11);
+        check(near(motion.x(), -2) && near(motion.y(), -2));
+        check(tracker.accept(Float.NaN, 0).equals(MouseRotation.Delta.ZERO));
+        check(tracker.accept(179, 91).equals(MouseRotation.Delta.ZERO));
+        check(tracker.accept(0, 0).equals(MouseRotation.Delta.ZERO));
+        tracker.reset(120, 0);
+        check(tracker.accept(120, 0).equals(MouseRotation.Delta.ZERO));
+        check(tracker.accept(125, -5).equals(new MouseRotation.Delta(5, -5)));
+        tracker.reset(Float.NaN, 0);
+        check(tracker.accept(0, 0).equals(MouseRotation.Delta.ZERO));
+        rejects(() -> new MouseRotation(0));
+        VirtualCursor cursor = new VirtualCursor(1000, 700, .05);
+        check(cursor.translate(10, -15) && near(cursor.x(), 510) && near(cursor.y(), 335));
+        check(!cursor.translate(Double.NaN, 0));
+        check(cursor.translate(10000, -10000) && cursor.x() < 1000 && near(cursor.x(), 1000) && cursor.y() == 0);
+        check(!cursor.translate(10, -10));
+    }
+
     /** Verifies replacement, identity-based closure and coordinated ownership. */
     private static void sessions() {
         UUID viewer = UUID.randomUUID();
@@ -95,6 +120,12 @@ public final class CoreSmoke {
         check(!registry.close(viewer, first));
         check(registry.close(viewer, second));
         check(registry.size() == 0 && disposed.equals(List.of(first, second)));
+        registry.replace(viewer, first);
+        check(!registry.transfer(viewer, second, first));
+        check(registry.transfer(viewer, first, second));
+        check(registry.get(viewer) == second && disposed.size() == 2);
+        check(!registry.close(viewer, first));
+        check(registry.close(viewer, second) && disposed.size() == 3);
         AtomicInteger closures = new AtomicInteger();
         SessionCoordinator coordinator = new SessionCoordinator();
         var a = coordinator.claim(viewer, closures::incrementAndGet);

@@ -6,7 +6,7 @@ import java.util.Objects;
 /** Immutable settings for optional detached, enclosed Display scenes. */
 public record DisplayCameraDefinition(Mode mode, double distance, double verticalOffset, double enclosureRadius,
                                       Material background, Material cursorBlock, double cursorSize,
-                                      double cursorSpeed, boolean confirmWithJump, int timeoutSeconds) {
+                                      double cursorSpeed, boolean confirmWithJump, int timeoutSeconds, DisplayMouseDefinition mouse) {
     /** Supported camera strategies. */
     public enum Mode { PLAYER_VIEW, VIRTUAL_SCENE }
 
@@ -22,8 +22,10 @@ public record DisplayCameraDefinition(Mode mode, double distance, double vertica
      * @param cursorSpeed fraction of shorter canvas dimension per tick
      * @param confirmWithJump whether jump confirms the pointed component
      * @param timeoutSeconds maximum detached session duration, even if the client cannot send input
+     * @param mouse detached input and cursor style
      */
     public DisplayCameraDefinition {
+        Objects.requireNonNull(mouse);
         Objects.requireNonNull(mode);
         if (background == null || cursorBlock == null) throw new IllegalArgumentException("Unknown camera block material");
         if (!Double.isFinite(distance) || distance < 1 || distance > 12
@@ -39,12 +41,12 @@ public record DisplayCameraDefinition(Mode mode, double distance, double vertica
     /** @return safe defaults that retain the original player view */
     public static DisplayCameraDefinition defaults() {
         return new DisplayCameraDefinition(Mode.PLAYER_VIEW, 2.5, 32, 12, Material.BLACK_CONCRETE,
-                Material.WHITE_CONCRETE, 8, .035, true, 120);
+                Material.WHITE_CONCRETE, 8, .035, true, 120, DisplayMouseDefinition.defaults());
     }
 
     /** @return whether this definition requests a detached camera */
     public boolean detached() { return mode == Mode.VIRTUAL_SCENE; }
 
     /** @return extra entities reserved for the camera, enclosure and cursor */
-    public int entityCount() { return detached() ? 8 : 0; }
+    public int entityCount() { return detached() ? 8 + (mouse.mouse() ? 1 : 0) : 0; }
 }

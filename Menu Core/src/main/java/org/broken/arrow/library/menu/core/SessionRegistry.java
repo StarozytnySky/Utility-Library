@@ -34,6 +34,20 @@ public final class SessionRegistry<S> {
     }
 
     /**
+     * Replaces the view identity without disposing resources explicitly transferred by the caller.
+     * @param viewer viewer identifier
+     * @param expected current view identity
+     * @param replacement replacement view sharing the transferred resources
+     * @return whether the transfer succeeded
+     */
+    public boolean transfer(UUID viewer, S expected, S replacement) {
+        Objects.requireNonNull(replacement);
+        if (expected == null || sessions.get(viewer) != expected) return false;
+        sessions.put(viewer, replacement);
+        return true;
+    }
+
+    /**
      * @param viewer viewer identifier
      * @return current session, or null
      */

@@ -16,6 +16,11 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerCa
 import org.broken.arrow.library.menu.display.DisplayMenuDefinition;
 import org.broken.arrow.library.menu.display.DisplayRenderBackend.SceneInput;
 
+import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientPlayerFlying;
+import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientHeldItemChange;
+import org.broken.arrow.library.menu.core.MouseRotation;
+import org.broken.arrow.library.menu.display.DisplayMouseDefinition;
+
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -33,10 +38,11 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
      * @param viewer viewer UUID
      * @param definition menu settings
      * @param cameraId expected camera entity ID
+     * @param heldSlot initial client hotbar selection
      * @return owned input state
      */
-    InputState attach(UUID viewer, DisplayMenuDefinition definition, int cameraId) {
-        InputState state = new InputState(definition, cameraId);
+    InputState attach(UUID viewer, DisplayMenuDefinition definition, int cameraId, int heldSlot) {
+        InputState state = new InputState(definition, cameraId, heldSlot);
         if (viewers.putIfAbsent(viewer, state) != null) throw new IllegalStateException("Duplicate virtual camera input session");
         try {
             if (manager == null) {
@@ -76,7 +82,14 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
         InputState state = viewers.get(uuid);
         if (state == null || event.isCancelled()) return;
         var type = event.getPacketType();
-        if (type == PacketType.Play.Client.PLAYER_INPUT) {
+        if (state.mouse.mouse() && (type == PacketType.Play.Client.PLAYER_ROTATION || type == PacketType.Play.Client.PLAYER_POSITION_AND_ROTATION)) {
+            var rotation = new WrapperPlayClientPlayerFlying(event).getLocation();
+            state.rotation(rotation.getYaw(), rotation.getPitch());
+            // Client-only mount rotation must never rotate or reposition the actual player.
+            event.setCancelled(true);
+        } else if (state.mouse.mouse() && (type == PacketType.Play.Client.VEHICLE_MOVE || type == PacketType.Play.Client.PLAYER_POSITION)) {
+            event.setCancelled(true);
+        } else if (type == PacketType.Play.Client.PLAYER_INPUT) {
             var input = new WrapperPlayClientPlayerInput(event);
             state.keys(input.isForward(), input.isBackward(), input.isLeft(), input.isRight(), input.isJump(), input.isShift());
             // Forward a neutral input so the server never retains a movement/sneak key from before the scene.
@@ -106,13 +119,16 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
             else if (type == PacketType.Play.Client.PLAYER_BLOCK_PLACEMENT)
                 state.acknowledge(new WrapperPlayClientPlayerBlockPlacement(event).getSequence());
             event.setCancelled(true);
-        } else if (type == PacketType.Play.Client.HELD_ITEM_CHANGE || type == PacketType.Play.Client.ENTITY_ACTION
+        } else if (type == PacketType.Play.Client.HELD_ITEM_CHANGE) {
+            state.slot(new WrapperPlayClientHeldItemChange(event).getSlot());
+            event.setCancelled(true);
+        } else if (type == PacketType.Play.Client.ENTITY_ACTION
                 || type == PacketType.Play.Client.CREATIVE_INVENTORY_ACTION || type == PacketType.Play.Client.CLICK_WINDOW
                 || type == PacketType.Play.Client.PLAYER_ABILITIES
                 || type == PacketType.Play.Client.SPECTATE_ENTITY || type == PacketType.Play.Client.CHANGE_GAME_MODE) {
             event.setCancelled(true);
         }
-        // Do not cancel movement/teleport acknowledgement, keep-alive or other transport packets.
+        // Do not cancel teleport acknowledgement, keep-alive or other transport packets.
         // Actual movement invalidates the scene in the primary-thread runtime.
     }
 
@@ -135,6 +151,18 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
         private final boolean leftClick;
         private final boolean confirmWithJump;
         private final int cameraId;
+        private final DisplayMouseDefinition mouse;
+        private final MouseRotation rotation;
+        private final int width;
+        private final int height;
+        private int heldSlot;
+        private double dx;
+        private double dy;
+        private double clickX;
+        private double clickY;
+        private int pageDelta;
+        private boolean resetPending;
+        private int resetWait;
         private int horizontal;
         private int vertical;
         private boolean jump;
@@ -147,8 +175,14 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
         /**
          * @param definition configured input policy
          * @param cameraId owned camera protocol ID
+         * @param heldSlot initial client slot
          */
-        private InputState(DisplayMenuDefinition definition, int cameraId) {
+        private InputState(DisplayMenuDefinition definition, int cameraId, int heldSlot) {
+            this.mouse = definition.camera().mouse();
+            this.rotation = new MouseRotation(mouse.maxDelta());
+            this.width = definition.canvas().logicalWidth();
+            this.height = definition.canvas().logicalHeight();
+            this.heldSlot = heldSlot;
             this.closeOnSwap = definition.input().close() == DisplayMenuDefinition.Close.SWAP_HAND;
             this.leftClick = definition.input().select() == DisplayMenuDefinition.Select.LEFT_CLICK;
             this.confirmWithJump = definition.camera().confirmWithJump();
@@ -165,16 +199,68 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
          * @param nextShift current sneak key
          */
         synchronized void keys(boolean forward, boolean backward, boolean left, boolean right, boolean nextJump, boolean nextShift) {
-            horizontal = (right ? 1 : 0) - (left ? 1 : 0);
-            vertical = (backward ? 1 : 0) - (forward ? 1 : 0);
-            if (nextJump && !jump && confirmWithJump) select = true;
+            horizontal = mouse.keyboard() ? (right ? 1 : 0) - (left ? 1 : 0) : 0;
+            vertical = mouse.keyboard() ? (backward ? 1 : 0) - (forward ? 1 : 0) : 0;
+            if (nextJump && !jump && confirmWithJump) requestSelect();
             if (nextShift && !shift && !closeOnSwap) close = true;
             jump = nextJump;
             shift = nextShift;
         }
 
         /** Coalesces selection requests until the main thread consumes them. */
-        synchronized void requestSelect() { select = true; }
+        synchronized void requestSelect() {
+            if (select) return;
+            select = true;
+            clickX = dx;
+            clickY = dy;
+            dx = 0;
+            dy = 0;
+        }
+
+        /**
+         * Accumulates bounded relative rotation; a correction waits for a near-zero pitch sample.
+         * @param yaw incoming yaw
+         * @param pitch incoming pitch
+         */
+        synchronized void rotation(float yaw, float pitch) {
+            if (!Float.isFinite(yaw) || !Float.isFinite(pitch) || Math.abs(pitch) > 90) return;
+            if (resetPending) {
+                if (Math.abs(pitch) <= 25 || ++resetWait >= 20) {
+                    rotation.reset(yaw, pitch);
+                    resetPending = false;
+                }
+                return;
+            }
+            var delta = rotation.accept(yaw, pitch);
+            dx = Math.clamp(dx + delta.x() * mouse.sensitivityX() * (mouse.invertX() ? -1 : 1), -width, width);
+            dy = Math.clamp(dy + delta.y() * mouse.sensitivityY() * (mouse.invertY() ? -1 : 1), -height, height);
+        }
+
+        /** @return current yaw for a pitch-only correction, or null when no correction is needed */
+        synchronized Float recenterYaw() {
+            if (!mouse.mouse() || !mouse.recenter() || resetPending || Math.abs(rotation.pitch()) < mouse.pitchThreshold()) return null;
+            resetPending = true;
+            resetWait = 0;
+            return rotation.yaw();
+        }
+
+        /**
+         * Interprets a changed client slot as a bounded paging gesture, not a raw wheel event.
+         * @param slot client-selected slot
+         */
+        synchronized void slot(int slot) {
+            if (slot < 0 || slot > 8) return;
+            int difference = Math.floorMod(slot - heldSlot + 4, 9) - 4;
+            heldSlot = slot;
+            if (mouse.scrollPages() && difference != 0 && !select) pageDelta = Integer.signum(difference);
+        }
+
+        /** Clears queued view-specific gestures after a compatible menu transition. */
+        synchronized void resetGestures() {
+            dx = dy = clickX = clickY = 0;
+            horizontal = vertical = pageDelta = 0;
+            select = false;
+        }
 
         /** Requests a close without executing Bukkit code on the network thread. */
         synchronized void requestClose() { close = true; }
@@ -200,10 +286,14 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
 
         /** @return current directions and one-shot action flags */
         synchronized SceneInput poll() {
-            if (horizontal == 0 && vertical == 0 && !select && !close) return SceneInput.NONE;
-            var result = new SceneInput(horizontal, vertical, select, close);
+            if (horizontal == 0 && vertical == 0 && !select && !close && dx == 0 && dy == 0 && pageDelta == 0) return SceneInput.NONE;
+            // A click is evaluated at the motion preceding it, not at a later cursor position.
+            var result = new SceneInput(horizontal, vertical, select, close, select ? clickX : dx, select ? clickY : dy,
+                    select ? 0 : pageDelta);
+            if (!select) { dx = dy = 0; }
             select = false;
             close = false;
+            pageDelta = 0;
             return result;
         }
     }

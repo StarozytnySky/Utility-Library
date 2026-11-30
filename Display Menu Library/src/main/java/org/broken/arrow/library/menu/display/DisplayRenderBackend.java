@@ -26,9 +26,12 @@ public interface DisplayRenderBackend {
      * @param vertical vertical movement direction (-1, 0, 1)
      * @param select pending selection edge
      * @param close pending closure edge
+     * @param dx logical horizontal mouse motion
+     * @param dy logical vertical mouse motion
+     * @param pageDelta bounded slot-change page direction
      */
-    record SceneInput(int horizontal, int vertical, boolean select, boolean close) {
-        public static final SceneInput NONE = new SceneInput(0, 0, false, false);
+    record SceneInput(int horizontal, int vertical, boolean select, boolean close, double dx, double dy, int pageDelta) {
+        public static final SceneInput NONE = new SceneInput(0, 0, false, false, 0, 0, 0);
     }
 
     /** A session-owned render surface, accessed only on the server thread. */
@@ -51,6 +54,9 @@ public interface DisplayRenderBackend {
          * @param y logical vertical position
          */
         default void cursor(double x, double y) { }
+
+        /** Clears pending view-specific gestures before a compatible scene transition. */
+        default void resetGestures() { }
 
         /** Releases all resources, including partially created primitives. */
         @Override

@@ -287,6 +287,10 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
         @Override
         public void cursor(double x, double y) { if (camera != null) camera.cursor(x, y); }
 
+        /** Clears pending input without destroying the compatible scene. */
+        @Override
+        public void resetGestures() { if (camera != null) camera.resetGestures(); }
+
         /** Restores the camera first, then removes all virtual menu entities. */
         @Override
         public void close() {

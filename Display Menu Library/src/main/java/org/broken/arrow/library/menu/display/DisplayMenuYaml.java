@@ -45,7 +45,7 @@ public final class DisplayMenuYaml {
      * @return compiled definition
      */
     public static DisplayMenuDefinition compile(String id, ConfigurationSection root) {
-        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug");
+        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector");
         ConfigurationSection c = section(root, "Canvas");
         keys(c, "Width", "Height", "World_Width", "World_Height", "Distance", "Layer_Step", "View_Range", "Block_Light", "Sky_Light");
         Canvas canvas = new Canvas(integer(c, "Width", 1000), integer(c, "Height", 700),
@@ -71,7 +71,7 @@ public final class DisplayMenuYaml {
             logOpenResult = bool(debug, "Log_Open_Result", false);
         }
         return new DisplayMenuDefinition(id, bool(root, "Enabled", false), string(root, "Permission", ""), canvas, input,
-                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult);
+                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false));
     }
 
     /**
@@ -83,12 +83,27 @@ public final class DisplayMenuYaml {
         if (!root.contains("Camera")) return DisplayCameraDefinition.defaults();
         ConfigurationSection c = section(root, "Camera");
         keys(c, "Mode", "Distance", "Vertical_Offset", "Enclosure_Radius", "Background_Block", "Cursor_Block",
-                "Cursor_Size", "Cursor_Speed", "Confirm_With_Jump", "Timeout_Seconds");
+                "Cursor_Size", "Cursor_Speed", "Confirm_With_Jump", "Timeout_Seconds", "Cursor");
         return new DisplayCameraDefinition(enumeration(c, "Mode", DisplayCameraDefinition.Mode.class, DisplayCameraDefinition.Mode.PLAYER_VIEW),
                 number(c, "Distance", 2.5), number(c, "Vertical_Offset", 32), number(c, "Enclosure_Radius", 12),
                 Material.matchMaterial(string(c, "Background_Block", "BLACK_CONCRETE")),
                 Material.matchMaterial(string(c, "Cursor_Block", "WHITE_CONCRETE")), number(c, "Cursor_Size", 8),
-                number(c, "Cursor_Speed", .035), bool(c, "Confirm_With_Jump", true), integer(c, "Timeout_Seconds", 120));
+                number(c, "Cursor_Speed", .035), bool(c, "Confirm_With_Jump", true), integer(c, "Timeout_Seconds", 120), mouse(c));
+    }
+
+    /**
+     * Compiles optional mouse settings, preserving the existing keyboard default.
+     * @param camera camera section
+     * @return validated cursor settings
+     */
+    private static DisplayMouseDefinition mouse(ConfigurationSection camera) {
+        if (!camera.contains("Cursor")) return DisplayMouseDefinition.defaults();
+        var c = section(camera, "Cursor");
+        keys(c, "Mode", "Sensitivity_X", "Sensitivity_Y", "Invert_X", "Invert_Y", "Recenter", "Pitch_Threshold", "Max_Delta", "Scroll_Pages", "Style", "Text");
+        return new DisplayMouseDefinition(enumeration(c, "Mode", DisplayMouseDefinition.Mode.class, DisplayMouseDefinition.Mode.KEYBOARD),
+                number(c, "Sensitivity_X", 10), number(c, "Sensitivity_Y", 10), bool(c, "Invert_X", false), bool(c, "Invert_Y", false),
+                bool(c, "Recenter", true), number(c, "Pitch_Threshold", 70), number(c, "Max_Delta", 90), bool(c, "Scroll_Pages", false),
+                enumeration(c, "Style", DisplayMouseDefinition.Style.class, DisplayMouseDefinition.Style.BLOCK), string(c, "Text", "<white>+"));
     }
 
     /**

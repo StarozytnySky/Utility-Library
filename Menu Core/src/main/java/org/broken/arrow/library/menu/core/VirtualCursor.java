@@ -35,8 +35,19 @@ public final class VirtualCursor {
             throw new IllegalArgumentException("Invalid cursor direction");
         if (horizontal == 0 && vertical == 0) return false;
         double step = horizontal != 0 && vertical != 0 ? speed / Math.sqrt(2) : speed;
-        double nextX = Math.clamp(x + horizontal * step, 0, Math.nextDown((double) width));
-        double nextY = Math.clamp(y + vertical * step, 0, Math.nextDown((double) height));
+        return translate(horizontal * step, vertical * step);
+    }
+
+    /**
+     * Applies bounded logical mouse movement independently of the keyboard speed.
+     * @param dx horizontal movement in logical units
+     * @param dy vertical movement in logical units
+     * @return whether the cursor changed position
+     */
+    public boolean translate(double dx, double dy) {
+        if (!Double.isFinite(dx) || !Double.isFinite(dy)) return false;
+        double nextX = Math.clamp(x + dx, 0, Math.nextDown((double) width));
+        double nextY = Math.clamp(y + dy, 0, Math.nextDown((double) height));
         boolean changed = nextX != x || nextY != y;
         x = nextX;
         y = nextY;

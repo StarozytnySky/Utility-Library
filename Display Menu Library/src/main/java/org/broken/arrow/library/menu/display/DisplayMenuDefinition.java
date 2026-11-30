@@ -13,7 +13,7 @@ import java.util.Set;
 /** Immutable compiled display menu; coordinates are logical pixels, not inventory slots. */
 public record DisplayMenuDefinition(String id, boolean enabled, String permission, Canvas canvas,
                                     Input input, List<Node> components, Grid grid, int maxEntities,
-                                    DisplayCameraDefinition camera, boolean logOpenResult) {
+                                    DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector) {
     /**
      * Validates the definition and its worst-case visible entity budget.
      * @param id menu identifier
@@ -26,6 +26,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param maxEntities maximum visible render primitives including scene infrastructure
      * @param camera optional detached camera settings
      * @param logOpenResult whether to log open outcomes
+     * @param requireClientDetector fail closed if a Bedrock-capable bridge cannot classify the viewer
      */
     public DisplayMenuDefinition {
         if (id == null || id.isBlank() || maxEntities < 1 || maxEntities > 512)

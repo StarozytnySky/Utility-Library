@@ -18,6 +18,13 @@ import org.bukkit.entity.BlockDisplay;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.TextDisplay;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Pig;
+import org.bukkit.entity.ItemDisplay;
+import org.bukkit.inventory.ItemStack;
+import net.kyori.adventure.text.minimessage.MiniMessage;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetPassengers;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerRotation;
 import org.bukkit.util.Transformation;
 import org.joml.Matrix3f;
 import org.joml.Quaternionf;
@@ -28,7 +35,7 @@ import java.util.List;
 
 /**
  * Owns an experimental detached camera, six opaque visual walls and one virtual cursor.
- * No actual blocks, game modes, world entities or player positions are changed.
+ * No actual blocks, game modes or world entities are changed by the renderer. Client mount prediction requires integration testing.
  */
 final class PacketVirtualCamera implements AutoCloseable {
     private final Player viewer;
@@ -38,9 +45,11 @@ final class PacketVirtualCamera implements AutoCloseable {
     private final Location origin;
     private final Location cursorOrigin;
     private final Quaternionf basis;
-    private final List<Display> handles = new ArrayList<>(8);
+    private final List<Entity> handles = new ArrayList<>(9);
     private PacketSceneInputRouter.InputState input;
-    private BlockDisplay cursor;
+    private Display cursor;
+    private Pig mount;
+    private boolean mountAttached;
     private boolean cameraSent;
     private boolean closed;
 
@@ -76,7 +85,7 @@ final class PacketVirtualCamera implements AutoCloseable {
         wall(r - .25, -r, -r, .25, diameter, diameter);
         wall(-r, -r, -r, diameter, .25, diameter);
         wall(-r, r - .25, -r, diameter, .25, diameter);
-        cursor = createBlock(cursorOrigin, definition.camera().cursorBlock());
+        cursor = createCursor();
         positionCursor(geometry.canvasWidth() * .5, geometry.canvasHeight() * .5);
         spawn(cursor, cursorOrigin);
         TextDisplay camera = origin.getWorld().createEntity(origin, TextDisplay.class);
@@ -90,10 +99,54 @@ final class PacketVirtualCamera implements AutoCloseable {
         camera.setBackgroundColor(org.bukkit.Color.fromARGB(0));
         camera.setTextOpacity((byte) 0);
         spawn(camera, origin);
-        input = router.attach(viewer.getUniqueId(), definition, camera.getEntityId());
+        input = router.attach(viewer.getUniqueId(), definition, camera.getEntityId(), viewer.getInventory().getHeldItemSlot());
+        if (definition.camera().mouse().mouse()) {
+            // The mount is near the actual body, never in the remote camera scene.
+            Location body = viewer.getLocation();
+            mount = body.getWorld().createEntity(body, Pig.class);
+            handles.add(mount);
+            mount.setInvisible(true);
+            mount.setAI(false);
+            mount.setGravity(false);
+            mount.setSilent(true);
+            mount.setCollidable(false);
+            spawn(mount, body);
+            mountAttached = true;
+            PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                    new WrapperPlayServerSetPassengers(mount.getEntityId(), new int[]{viewer.getEntityId()}));
+        }
         // Mark before sending so failure cleanup also handles a partially accepted camera packet.
         cameraSent = true;
         PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerCamera(camera.getEntityId()));
+    }
+
+    /** @return a tracked cursor using the configured primitive style */
+    private Display createCursor() {
+        var settings = definition.camera();
+        if (settings.mouse().style() == org.broken.arrow.library.menu.display.DisplayMouseDefinition.Style.BLOCK)
+            return createBlock(cursorOrigin, settings.cursorBlock());
+        Display display;
+        if (settings.mouse().style() == org.broken.arrow.library.menu.display.DisplayMouseDefinition.Style.TEXT) {
+            TextDisplay text = cursorOrigin.getWorld().createEntity(cursorOrigin, TextDisplay.class);
+            text.text(MiniMessage.miniMessage().deserialize(settings.mouse().text()));
+            text.setDefaultBackground(false);
+            text.setBackgroundColor(org.bukkit.Color.fromARGB(0));
+            text.setShadowed(true);
+            display = text;
+        } else {
+            ItemDisplay item = cursorOrigin.getWorld().createEntity(cursorOrigin, ItemDisplay.class);
+            item.setItemStack(new ItemStack(settings.cursorBlock()));
+            item.setItemDisplayTransform(ItemDisplay.ItemDisplayTransform.GUI);
+            display = item;
+        }
+        handles.add(display);
+        display.setGravity(false);
+        display.setBillboard(Display.Billboard.FIXED);
+        display.setBrightness(new Display.Brightness(definition.canvas().blockLight(), definition.canvas().skyLight()));
+        display.setViewRange(Math.max(1, definition.canvas().viewRange()));
+        display.setDisplayWidth(0);
+        display.setDisplayHeight(0);
+        return display;
     }
 
     /**
@@ -144,11 +197,14 @@ final class PacketVirtualCamera implements AutoCloseable {
         // to retain the cursor's logical position on the base hit plane.
         Vec eye = geometry.center().add(geometry.normal().scale(definition.camera().distance()));
         double ratio = 1 - depth / definition.camera().distance();
-        Vec base = geometry.point(x - size * .5, y + size * .5, 0);
+        boolean block = cursor instanceof BlockDisplay;
+        Vec base = geometry.point(block ? x - size * .5 : x, block ? y + size * .5 : y, 0);
         Vec point = eye.add(base.subtract(eye).scale(ratio));
-        cursor.setTransformation(new Transformation(vector(point.subtract(geometry.center())), new Quaternionf(basis),
-                new Vector3f((float) (size * geometry.width() / geometry.canvasWidth() * ratio),
-                        (float) (size * geometry.height() / geometry.canvasHeight() * ratio), .002f), new Quaternionf()));
+        float sx = (float) (size * geometry.width() / geometry.canvasWidth() * ratio);
+        float sy = (float) (size * geometry.height() / geometry.canvasHeight() * ratio);
+        Vector3f scale = block ? new Vector3f(sx, sy, .002f)
+                : new Vector3f(cursor instanceof TextDisplay ? sy * 5 : sy);
+        cursor.setTransformation(new Transformation(vector(point.subtract(geometry.center())), new Quaternionf(basis), scale, new Quaternionf()));
     }
 
     /**
@@ -166,8 +222,14 @@ final class PacketVirtualCamera implements AutoCloseable {
     SceneInput pollInput() {
         if (input == null) return SceneInput.NONE;
         acknowledgePredictions();
+        Float yaw = input.recenterYaw();
+        if (yaw != null && transportReady()) PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                new WrapperPlayServerPlayerRotation(yaw, false, 0, false));
         return input.poll();
     }
+
+    /** Clears pending view gestures while preserving the camera and mouse baseline. */
+    void resetGestures() { if (input != null) input.resetGestures(); }
 
     /** Sends at most one coalesced prediction acknowledgement per tick. */
     private void acknowledgePredictions() {
@@ -182,7 +244,7 @@ final class PacketVirtualCamera implements AutoCloseable {
      * @param display unspawned display entity
      * @param location spawn location
      */
-    private void spawn(Display display, Location location) {
+    private void spawn(Entity display, Location location) {
         PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerSpawnEntity(display.getEntityId(),
                 display.getUniqueId(), SpigotConversionUtil.fromBukkitEntityType(display.getType()),
                 SpigotConversionUtil.fromBukkitLocation(location), 0, 0, null));
@@ -190,7 +252,7 @@ final class PacketVirtualCamera implements AutoCloseable {
     }
 
     /** @param display entity whose metadata should be sent */
-    private void metadata(Display display) {
+    private void metadata(Entity display) {
         PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
                 new WrapperPlayServerEntityMetadata(display.getEntityId(), SpigotConversionUtil.getEntityMetadata(display)));
     }
@@ -206,6 +268,12 @@ final class PacketVirtualCamera implements AutoCloseable {
         if (closed) return;
         closed = true;
         try {
+            if (mountAttached && transportReady()) {
+                PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerSetPassengers(mount.getEntityId(), new int[0]));
+                Location body = viewer.getLocation();
+                PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                        new WrapperPlayServerPlayerRotation(body.getYaw(), false, body.getPitch(), false));
+            }
             if (cameraSent && transportReady()) {
                 if (input == null || !input.superseded())
                     PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerCamera(viewer.getEntityId()));
@@ -222,11 +290,12 @@ final class PacketVirtualCamera implements AutoCloseable {
                 try {
                     if (!handles.isEmpty() && transportReady()) {
                         PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerDestroyEntities(
-                                handles.stream().mapToInt(Display::getEntityId).toArray()));
+                                handles.stream().mapToInt(Entity::getEntityId).toArray()));
                     }
                 } finally {
                     handles.clear();
                     cursor = null;
+                    mount = null;
                     input = null;
                 }
             }

@@ -87,6 +87,34 @@ final class DisplayMenuYamlTest {
         assertTrue(definition.logOpenResult());
     }
 
+    /**
+     * Verifies the ninth scene entity and explicit cross-play policy.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesHybridCursor() throws InvalidConfigurationException {
+        var definition = compile(VALID.replace("Max_Entities: 1", "Max_Entities: 10")
+                + "Camera:\n  Mode: VIRTUAL_SCENE\n  Cursor:\n    Mode: HYBRID\n    Style: TEXT\nRequire_Client_Detector: true\n");
+        assertEquals(9, definition.camera().entityCount());
+        assertTrue(definition.camera().mouse().mouse());
+        assertTrue(definition.camera().mouse().keyboard());
+        assertEquals(DisplayMouseDefinition.Style.TEXT, definition.camera().mouse().style());
+        assertTrue(definition.requireClientDetector());
+    }
+
+    /** Rejects the virtual mount when its ninth scene entity exceeds the budget. */
+    @Test
+    void rejectsMouseBudgetOverflow() {
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID.replace("Max_Entities: 1", "Max_Entities: 9")
+                + "Camera:\n  Mode: VIRTUAL_SCENE\n  Cursor:\n    Mode: MOUSE\n"));
+    }
+
+    /** Rejects invalid cursor sensitivity rather than silently accepting broken motion. */
+    @Test
+    void rejectsInvalidSensitivity() {
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Camera:\n  Cursor:\n    Sensitivity_X: -1\n"));
+    }
+
     /** Rejects a detached scene whose infrastructure exceeds the configured entity budget. */
     @Test
     void rejectsDetachedSceneBudgetOverflow() {

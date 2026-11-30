@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /** Main-thread, private Display Menu runtime with server-authoritative actions. */
@@ -104,8 +105,10 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             var camera = definition.camera();
             // Registry-dependent block checks run only on a live server, not during pure YAML compilation.
             if (!camera.background().isBlock() || !camera.background().isOccluding()
-                    || !camera.cursorBlock().isBlock() || !camera.cursorBlock().isOccluding())
-                throw new IllegalArgumentException("Virtual camera requires opaque block materials");
+                    || (camera.mouse().style() == DisplayMouseDefinition.Style.BLOCK
+                        && (!camera.cursorBlock().isBlock() || !camera.cursorBlock().isOccluding()))
+                    || (camera.mouse().style() == DisplayMouseDefinition.Style.ITEM && !camera.cursorBlock().isItem()))
+                throw new IllegalArgumentException("Invalid virtual camera background or cursor material");
         }
         validateActions(definition.components());
         if (definition.grid() != null) validateActions(definition.grid().template());
@@ -127,10 +130,23 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
      * @return precise server-side open outcome (not a client render acknowledgement)
      */
     public DisplayOpenResult open(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> data) {
+        return open(viewer, definition, data, ignored -> true);
+    }
+
+    /**
+     * Opens a view with an additional server-side access guard that is rechecked while active.
+     * @param viewer viewer
+     * @param definition compiled template
+     * @param data immutable entry snapshot
+     * @param access main-thread, non-blocking additional permission guard
+     * @return open outcome
+     */
+    public DisplayOpenResult open(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> data, Predicate<Player> access) {
         requireMainThread();
         Objects.requireNonNull(viewer);
         Objects.requireNonNull(definition);
-        DisplayOpenResult result = openInternal(viewer, definition, data);
+        Objects.requireNonNull(access);
+        DisplayOpenResult result = openInternal(viewer, definition, data, access);
         if (definition.logOpenResult()) owner.getLogger().info("Display Menu " + definition.id() + " open result: " + result);
         return result;
     }
@@ -140,14 +156,18 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
      * @param viewer viewer
      * @param definition validated menu definition
      * @param data entry snapshot
+     * @param access additional server-side access guard
      * @return open outcome
      */
-    private DisplayOpenResult openInternal(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> data) {
+    private DisplayOpenResult openInternal(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> data, Predicate<Player> access) {
         if (closed) return DisplayOpenResult.RUNTIME_CLOSED;
         if (!definition.enabled()) return DisplayOpenResult.DISABLED;
         if (!supportedServer()) return DisplayOpenResult.UNSUPPORTED_SERVER;
         if (!viewer.isOnline() || viewer.isDead()) return DisplayOpenResult.INVALID_PLAYER_STATE;
-        if (!DisplayFrame.allowed(viewer, definition.permission())) return DisplayOpenResult.PERMISSION_DENIED;
+        if (!DisplayFrame.allowed(viewer, definition.permission()) || !access.test(viewer)) return DisplayOpenResult.PERMISSION_DENIED;
+        var platform = DisplayClientDetector.detect(viewer.getUniqueId());
+        if (platform == DisplayClientDetector.Platform.BEDROCK) return DisplayOpenResult.BEDROCK_CLIENT;
+        if (platform == DisplayClientDetector.Platform.UNKNOWN || (platform == DisplayClientDetector.Platform.NO_LOCAL_BRIDGE && definition.requireClientDetector())) return DisplayOpenResult.CLIENT_PLATFORM_UNKNOWN;
         try {
             if (!backend.available(viewer)) return DisplayOpenResult.BACKEND_UNAVAILABLE;
         } catch (RuntimeException | LinkageError failure) {
@@ -183,6 +203,27 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             owner.getLogger().log(Level.WARNING, "Invalid Display Menu " + definition.id(), failure);
             return DisplayOpenResult.INVALID_DEFINITION;
         }
+        Session previous = sessions.get(viewer.getUniqueId());
+        if (previous != null && previous.cursor != null && valid(previous)
+                && previous.definition.canvas().equals(definition.canvas())
+                && previous.definition.camera().equals(definition.camera())
+                && previous.definition.input().equals(definition.input())) {
+            // Transfer the scene lease, cursor and original timeout to a new view identity.
+            // Pending callbacks still reference the old identity and cannot execute on the new view.
+            Session replacement = new Session(previous, definition, entries, frame, access);
+            try {
+                previous.scene.resetGestures();
+                previous.scene.hover(null);
+                previous.scene.render(frame);
+                if (!sessions.transfer(viewer.getUniqueId(), previous, replacement)) throw new IllegalStateException("Display scene changed during transfer");
+                updateHover(replacement, null);
+                return DisplayOpenResult.SUCCESS;
+            } catch (RuntimeException | LinkageError failure) {
+                close(viewer);
+                owner.getLogger().log(Level.WARNING, "Failed to transition Display Menu " + definition.id(), failure);
+                return DisplayOpenResult.RENDER_FAILED;
+            }
+        }
         close(viewer);
         viewer.closeInventory();
         Session session = null;
@@ -192,7 +233,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             // Release the previous runtime before sending any camera or scene packets.
             lease = coordinator.claim(viewer.getUniqueId(), () -> close(viewer));
             scene = backend.open(viewer, geometry, definition);
-            session = new Session(viewer, definition, entries, geometry, eye, scene, frame);
+            session = new Session(viewer, definition, entries, geometry, eye, scene, frame, access);
             session.lease = lease;
             session.expiresAt = tick + camera.timeoutSeconds() * 20L;
             sessions.replace(viewer.getUniqueId(), session);
@@ -247,11 +288,18 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                 if (session.cursor != null) {
                     var input = session.scene.pollInput();
                     if (input.close()) { close(player); continue; }
-                    if (session.cursor.move(input.horizontal(), input.vertical())) {
+                    boolean moved = session.cursor.translate(input.dx(), input.dy());
+                    if (!input.select() || !session.definition.camera().mouse().mouse())
+                        moved |= session.cursor.move(input.horizontal(), input.vertical());
+                    if (moved) {
                         session.scene.cursor(session.cursor.x(), session.cursor.y());
                         updateHover(session, null);
                     }
                     if (input.select()) click(session);
+                    else if (input.pageDelta() != 0 && tick >= session.nextClick) {
+                        session.nextClick = tick + session.definition.input().clickCooldown();
+                        page(session, session.frame.page().page() + input.pageDelta());
+                    }
                 } else {
                     Location eye = player.getEyeLocation();
                     if (!eye.equals(session.lastEye)) updateHover(session, eye);
@@ -274,7 +322,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
     private boolean valid(Session session) {
         Player viewer = session.viewer;
         if (!viewer.isOnline() || viewer.isDead() || !viewer.getWorld().equals(session.openingEye.getWorld())
-                || !DisplayFrame.allowed(viewer, session.definition.permission())) return false;
+                || !DisplayFrame.allowed(viewer, session.definition.permission()) || !session.access.test(viewer)) return false;
         double max = session.definition.input().maxMovement();
         // Body movement, not look direction or a client-only camera, invalidates the session.
         if (session.cursor != null && (viewer.isInsideVehicle() || viewer.isSleeping() || viewer.isGliding()
@@ -329,7 +377,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         if (target == null) return;
         session.pending = true;
         session.nextClick = tick + session.definition.input().clickCooldown();
-        Bukkit.getScheduler().runTask(owner, () -> {
+        Runnable execute = () -> {
             session.pending = false;
             if (sessions.get(session.viewer.getUniqueId()) != session || !valid(session)) return;
             try {
@@ -348,7 +396,9 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                 owner.getLogger().log(Level.WARNING, "Display Menu action failed", failure);
                 sessions.close(session.viewer.getUniqueId(), session);
             }
-        });
+        };
+        if (session.cursor != null) execute.run();
+        else Bukkit.getScheduler().runTask(owner, execute);
     }
 
     /**
@@ -547,6 +597,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
     private static final class Session {
         private final Player viewer;
         private final DisplayMenuDefinition definition;
+        private final Predicate<Player> access;
         private final List<DisplayEntry> entries;
         private final CanvasGeometry geometry;
         private final Location openingEye;
@@ -570,11 +621,13 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
          * @param openingEye initial eye pose
          * @param scene owned transport scene
          * @param frame initial visible frame
+         * @param access additional access guard
          */
         private Session(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> entries, CanvasGeometry geometry,
-                        Location openingEye, DisplayRenderBackend.Scene scene, DisplayFrame frame) {
+                        Location openingEye, DisplayRenderBackend.Scene scene, DisplayFrame frame, Predicate<Player> access) {
             this.viewer = viewer;
             this.definition = definition;
+            this.access = access;
             this.entries = entries;
             this.geometry = geometry;
             this.openingEye = openingEye;
@@ -583,6 +636,30 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             this.frame = frame;
             this.cursor = definition.camera().detached() ? new VirtualCursor(geometry.canvasWidth(), geometry.canvasHeight(),
                     definition.camera().cursorSpeed()) : null;
+        }
+
+        /**
+         * Transfers a compatible scene into a fresh menu view without resetting camera or cursor.
+         * @param previous previous view owning the scene lease
+         * @param definition next definition with identical scene and input settings
+         * @param entries next permitted entries
+         * @param frame next visible frame
+         * @param access next additional access guard
+         */
+        private Session(Session previous, DisplayMenuDefinition definition, List<DisplayEntry> entries, DisplayFrame frame, Predicate<Player> access) {
+            this.viewer = previous.viewer;
+            this.definition = definition;
+            this.access = access;
+            this.entries = entries;
+            this.geometry = previous.geometry;
+            this.openingEye = previous.openingEye;
+            this.openingBody = previous.openingBody;
+            this.scene = previous.scene;
+            this.cursor = previous.cursor;
+            this.frame = frame;
+            this.lease = previous.lease;
+            this.expiresAt = previous.expiresAt;
+            this.nextClick = previous.nextClick;
         }
     }
 }
