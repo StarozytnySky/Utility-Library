@@ -145,15 +145,19 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
         if (event.isCancelled()) return;
         var type = event.getPacketType();
         if (type != PacketType.Play.Server.CAMERA && type != PacketType.Play.Server.ACTION_BAR
-                && type != PacketType.Play.Server.SYSTEM_CHAT_MESSAGE) return;
+                && type != PacketType.Play.Server.SYSTEM_CHAT_MESSAGE
+                && type != PacketType.Play.Server.SET_TITLE_TEXT && type != PacketType.Play.Server.SET_TITLE_SUBTITLE) return;
         UUID uuid = event.getUser().getUUID();
         if (uuid == null) return;
         InputState state = viewers.get(uuid);
         if (state == null) return;
         if (type == PacketType.Play.Server.CAMERA) {
             if (new WrapperPlayServerCamera(event).getCameraId() != state.cameraId) state.supersede();
+        } else if (state.hideTitles && (type == PacketType.Play.Server.SET_TITLE_TEXT || type == PacketType.Play.Server.SET_TITLE_SUBTITLE)) {
+            // Do not suppress title timings or clear packets; those are not transient text.
+            event.setCancelled(true);
         } else if (state.hideActionBar && (type == PacketType.Play.Server.ACTION_BAR
-                || new WrapperPlayServerSystemChatMessage(event).isOverlay())) {
+                || (type == PacketType.Play.Server.SYSTEM_CHAT_MESSAGE && new WrapperPlayServerSystemChatMessage(event).isOverlay()))) {
             // Action bars are transient; never suppress ordinary chat or replay stale messages.
             event.setCancelled(true);
         }
@@ -162,6 +166,7 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
     /** One synchronized mailbox; held direction plus coalesced edge-triggered actions. */
     static final class InputState {
         private final boolean hideActionBar;
+        private final boolean hideTitles;
         private final boolean closeOnSwap;
         private final boolean leftClick;
         private final boolean confirmWithJump;
@@ -194,7 +199,8 @@ final class PacketSceneInputRouter extends PacketListenerAbstract {
          * @param heldSlot initial client slot
          */
         private InputState(DisplayMenuDefinition definition, int cameraId, int heldSlot) {
-            this.hideActionBar = definition.hideActionBar();
+            this.hideActionBar = definition.hud().hideActionBar();
+            this.hideTitles = definition.hud().hideTitles();
             this.mouse = definition.camera().mouse();
             this.rotation = new MouseRotation(mouse.maxDelta());
             this.width = definition.canvas().logicalWidth();

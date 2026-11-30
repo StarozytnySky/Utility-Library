@@ -224,7 +224,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                 && previous.definition.canvas().equals(definition.canvas())
                 && previous.definition.camera().equals(definition.camera())
                 && previous.definition.input().equals(definition.input())
-                && previous.definition.hideActionBar() == definition.hideActionBar()) {
+                && previous.definition.hud().equals(definition.hud())) {
             // Transfer the scene lease, cursor and original timeout to a new view identity.
             // Pending callbacks still reference the old identity and cannot execute on the new view.
             MenuSession replacement = new MenuSession(previous, definition, entries, frame, access);
@@ -620,7 +620,10 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
     @EventHandler
     public void onDisable(PluginDisableEvent event) {
         if (event.getPlugin() == owner) close();
-        else if (event.getPlugin().getName().equalsIgnoreCase("packetevents")) closeAll();
+        else if (event.getPlugin().getName().equalsIgnoreCase("packetevents")) {
+            try { closeAll(); }
+            finally { backend.close(); }
+        }
     }
 
     /** Unregisters listeners, stops the scheduler and releases all owned sessions. */
@@ -633,7 +636,10 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         try { sessions.closeAll(); }
         finally {
             try { HandlerList.unregisterAll(this); }
-            finally { coordinator.close(); }
+            finally {
+                try { coordinator.close(); }
+                finally { backend.close(); }
+            }
         }
     }
 

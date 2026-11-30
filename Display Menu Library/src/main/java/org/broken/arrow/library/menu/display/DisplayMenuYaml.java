@@ -80,14 +80,22 @@ public final class DisplayMenuYaml {
             for (String value : settings.getStringList("Strategies"))
                 fallback.add(DisplayFallback.valueOf(value.toUpperCase(Locale.ROOT)));
         }
-        boolean hideActionBar = false;
-        if (root.contains("HUD")) {
-            ConfigurationSection hud = section(root, "HUD");
-            keys(hud, "Hide_Action_Bar");
-            hideActionBar = bool(hud, "Hide_Action_Bar", false);
-        }
+        DisplayHudDefinition hud = hud(root);
         return new DisplayMenuDefinition(id, bool(root, "Enabled", false), string(root, "Permission", ""), canvas, input,
-                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hideActionBar, string(root, "Back_Action_Key", ""));
+                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""));
+    }
+
+    /**
+     * Compiles the optional HUD mask without enabling packet observation by default.
+     * @param root root menu configuration
+     * @return validated overlay policy
+     */
+    private static DisplayHudDefinition hud(ConfigurationSection root) {
+        if (!root.contains("HUD")) return DisplayHudDefinition.NONE;
+        ConfigurationSection settings = section(root, "HUD");
+        keys(settings, "Hide_Action_Bar", "Hide_Titles", "Hide_Sidebar", "Hide_Boss_Bars");
+        return new DisplayHudDefinition(bool(settings, "Hide_Action_Bar", false), bool(settings, "Hide_Titles", false),
+                bool(settings, "Hide_Sidebar", false), bool(settings, "Hide_Boss_Bars", false));
     }
 
     /**

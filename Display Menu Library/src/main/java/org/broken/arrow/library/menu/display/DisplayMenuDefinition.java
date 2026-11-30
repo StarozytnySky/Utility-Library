@@ -14,7 +14,7 @@ import java.util.Set;
 public record DisplayMenuDefinition(String id, boolean enabled, String permission, Canvas canvas,
                                     Input input, List<Node> components, Grid grid, int maxEntities,
                                     DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector,
-                                    List<DisplayFallback> fallback, boolean hideActionBar, String backActionKey) {
+                                    List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey) {
     /**
      * Validates the definition and its worst-case visible entity budget.
      * @param id menu identifier
@@ -29,7 +29,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param logOpenResult whether to log open outcomes
      * @param requireClientDetector fail closed if a Bedrock-capable bridge cannot classify the viewer
      * @param fallback ordered alternate display strategies
-     * @param hideActionBar suppress transient action bars while detached
+     * @param hud optional client-only overlay policy
      * @param backActionKey optional trusted back action invoked by the swap-hand gesture
      */
     public DisplayMenuDefinition {
@@ -39,6 +39,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         Objects.requireNonNull(canvas);
         Objects.requireNonNull(input);
         Objects.requireNonNull(camera);
+        Objects.requireNonNull(hud);
         Objects.requireNonNull(backActionKey);
         if (!backActionKey.isEmpty() && input.close() == Close.SWAP_HAND)
             throw new IllegalArgumentException("Back action conflicts with the swap-hand close gesture");
@@ -64,7 +65,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      */
     public DisplayMenuDefinition withCamera(DisplayCameraDefinition replacement) {
         return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
-                replacement, logOpenResult, requireClientDetector, List.of(), hideActionBar, backActionKey);
+                replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey);
     }
 
     /**

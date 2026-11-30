@@ -29,10 +29,71 @@ public final class CoreSmoke {
         geometry();
         cursor();
         mouse();
+        hud();
         sessions();
         isolatedClassloader();
         actions();
         System.out.println("Core checks passed: " + checks);
+    }
+
+    /** Verifies bounded overlay tracking, authoritative restoration and independent mask lifetimes. */
+    private static void hud() {
+        HudLedger<String> hud = new HudLedger<>(2);
+        UUID a = new UUID(0, 1), b = new UUID(0, 2), c = new UUID(0, 3), d = new UUID(0, 4);
+        hud.addBar(a, "old-a");
+        hud.addBar(b, "old-b");
+        hud.addBar(c, "overflow");
+        hud.updateBar(d, previous -> "unknown");
+        hud.assign(0, "player-list");
+        hud.assign(1, "old-sidebar");
+        hud.assign(2, "below-name");
+        hud.assign(3, "team-black");
+        hud.assign(18, "team-white");
+        hud.assign(19, "invalid-slot");
+        var opening = hud.begin(true, true);
+        check(opening.bars().equals(Map.of(a, "old-a", b, "old-b")));
+        check(new ArrayList<>(opening.bars().keySet()).equals(List.of(a, b)));
+        check(opening.sidebars().equals(Map.of(1, "old-sidebar", 3, "team-black", 18, "team-white")));
+        rejects(() -> new HudLedger<String>(0));
+        check(hud.maskBar(a, false, false));
+        check(!hud.maskBar(c, true, false));
+        check(!hud.maskBar(d, false, false));
+        hud.updateBar(a, previous -> "new-a");
+        hud.removeBar(b);
+        check(!hud.maskBar(b, false, true));
+        check(!hud.maskBar(b, false, false));
+        hud.addBar(c, "new-c");
+        check(hud.maskBar(c, true, false));
+        hud.updateBar(c, previous -> "latest-c");
+        hud.assign(1, "new-sidebar");
+        check(hud.maskAssignment(1, "new-sidebar"));
+        hud.assign(3, "");
+        check(!hud.maskAssignment(3, ""));
+        hud.removeObjective("team-white");
+        hud.assign(6, "new-team");
+        check(hud.maskAssignment(6, "new-team"));
+        check(!hud.maskAssignment(0, "player-list"));
+        check(!hud.maskAssignment(2, "below-name"));
+        check(!hud.maskAssignment(19, "invalid-slot"));
+        var closing = hud.end();
+        check(closing.bars().equals(Map.of(a, "new-a", c, "latest-c")));
+        check(closing.sidebars().equals(Map.of(1, "new-sidebar", 6, "new-team")));
+        check(opening.bars().get(a).equals("old-a"));
+        check(hud.end().bars().isEmpty() && hud.end().sidebars().isEmpty());
+        check(!hud.maskBar(a, false, false));
+        check(!hud.maskAssignment(1, "new-sidebar"));
+        var sidebarOnly = hud.begin(true, false);
+        check(sidebarOnly.bars().isEmpty() && sidebarOnly.sidebars().size() == 2);
+        check(!hud.maskBar(c, false, false));
+        check(hud.end().bars().isEmpty());
+        var bossOnly = hud.begin(false, true);
+        check(bossOnly.sidebars().isEmpty() && bossOnly.bars().size() == 2);
+        check(!hud.maskAssignment(1, "new-sidebar"));
+        hud.removeBar(a);
+        hud.removeBar(c);
+        check(hud.end().bars().isEmpty());
+        check(HudLedger.sidebarSlot(1) && HudLedger.sidebarSlot(3) && HudLedger.sidebarSlot(18));
+        check(!HudLedger.sidebarSlot(-1) && !HudLedger.sidebarSlot(0) && !HudLedger.sidebarSlot(2) && !HudLedger.sidebarSlot(19));
     }
 
     /** Verifies pagination bounds, empty data sets and integer overflow protection. */

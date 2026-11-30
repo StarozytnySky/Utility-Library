@@ -2,6 +2,7 @@ package org.broken.arrow.library.menu.display.packet;
 
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.protocol.player.ClientVersion;
+import com.github.retrooper.packetevents.protocol.ConnectionState;
 import com.github.retrooper.packetevents.util.PEVersion;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
@@ -35,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.logging.Logger;
 
 /**
  * Private packet transport using Paper's unspawned display entities as metadata builders.
@@ -44,8 +46,37 @@ import java.util.Objects;
 public final class PacketDisplayBackend implements DisplayRenderBackend {
     private final PacketSceneInputRouter inputRouter = new PacketSceneInputRouter();
     private static final PEVersion MINIMUM_VERSION = new PEVersion(2, 14, 0);
-    /** Creates a transport backed by the server's existing PacketEvents instance. */
-    public PacketDisplayBackend() { }
+    private final Logger logger;
+    private PacketHudTracker hudTracker;
+
+    /**
+     * Creates a transport backed by the server's existing PacketEvents instance.
+     * @param logger owning plugin's diagnostic logger
+     */
+    public PacketDisplayBackend(Logger logger) { this.logger = Objects.requireNonNull(logger); }
+
+    /**
+     * Enables optional persistent HUD observation before any sessions are opened, preferably at startup.
+     * Disable only after closing all scenes, for example during an atomic configuration reload.
+     * @param enabled whether a loaded detached menu requests sidebar or boss bar masking
+     */
+    public void configureHudTracking(boolean enabled) {
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("HUD configuration requires the primary server thread");
+        if (enabled) {
+            if (hudTracker == null) {
+                if (!dependencyReady()) throw new IllegalStateException("PacketEvents HUD transport unavailable");
+                hudTracker = new PacketHudTracker(logger);
+            }
+        } else if (hudTracker != null) {
+            PacketHudTracker previous = hudTracker;
+            hudTracker = null;
+            previous.close();
+        }
+    }
+
+    /** Retires the optional overlay journal after the runtime has closed all scenes. */
+    @Override
+    public void close() { configureHudTracking(false); }
 
     /**
      * Checks the initialized external dependency without attempting to bootstrap it.
@@ -64,7 +95,10 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
     @Override
     public boolean available(Player viewer) {
         if (!dependencyReady()) return false;
-        var version = PacketEvents.getAPI().getPlayerManager().getClientVersion(viewer);
+        var manager = PacketEvents.getAPI().getPlayerManager();
+        var user = manager.getUser(viewer);
+        if (user == null || user.getEncoderState() != ConnectionState.PLAY) return false;
+        var version = manager.getClientVersion(viewer);
         return version != null && version != ClientVersion.UNKNOWN && version.isRelease()
                 && version.isNewerThanOrEquals(ClientVersion.V_26_1);
     }
@@ -78,7 +112,8 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
     @Override
     public Scene open(Player viewer, CanvasGeometry geometry, DisplayMenuDefinition definition) {
         if (!available(viewer)) throw new IllegalStateException("PacketEvents display transport unavailable");
-        return new PacketScene(viewer, geometry, definition, inputRouter);
+        if (definition.camera().detached() && definition.hud().tracked()) configureHudTracking(true);
+        return new PacketScene(viewer, geometry, definition, inputRouter, hudTracker);
     }
 
     /** Owns the virtual entities and their latest render state for one viewer. */
@@ -99,12 +134,13 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
          * @param geometry anchored plane
          * @param definition rendering and camera settings
          * @param inputRouter shared input router
+         * @param hudTracker optional shared HUD observer
          */
-        private PacketScene(Player viewer, CanvasGeometry geometry, DisplayMenuDefinition definition, PacketSceneInputRouter inputRouter) {
+        private PacketScene(Player viewer, CanvasGeometry geometry, DisplayMenuDefinition definition, PacketSceneInputRouter inputRouter, PacketHudTracker hudTracker) {
             this.viewer = viewer;
             this.geometry = geometry;
             this.canvas = definition.canvas();
-            this.camera = definition.camera().detached() ? new PacketVirtualCamera(viewer, geometry, definition, inputRouter) : null;
+            this.camera = definition.camera().detached() ? new PacketVirtualCamera(viewer, geometry, definition, inputRouter, hudTracker) : null;
             Vec center = geometry.center();
             this.origin = new Location(viewer.getWorld(), center.x(), center.y(), center.z(), 0, 0);
             this.basis = new Quaternionf().setFromNormalized(new Matrix3f().setColumn(0, vector(geometry.right()))

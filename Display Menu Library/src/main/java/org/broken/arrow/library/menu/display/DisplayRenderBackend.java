@@ -4,7 +4,11 @@ import org.broken.arrow.library.menu.core.CanvasGeometry;
 import org.bukkit.entity.Player;
 
 /** Transport SPI; the menu engine itself does not depend on PacketEvents. */
-public interface DisplayRenderBackend {
+public interface DisplayRenderBackend extends AutoCloseable {
+    /** Releases backend-wide resources after all owned scenes have been closed. */
+    @Override
+    default void close() { }
+
     /**
      * @param viewer intended viewer
      * @return whether this transport supports the viewer

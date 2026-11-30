@@ -25,6 +25,8 @@ import org.bukkit.inventory.ItemStack;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetPassengers;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPlayerRotation;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerActionBar;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerClearTitles;
 import org.bukkit.util.Transformation;
 import org.joml.Matrix3f;
 import org.joml.Quaternionf;
@@ -42,6 +44,8 @@ final class PacketVirtualCamera implements AutoCloseable {
     private final CanvasGeometry geometry;
     private final DisplayMenuDefinition definition;
     private final PacketSceneInputRouter router;
+    private final PacketHudTracker hudTracker;
+    private PacketHudTracker.Lease hudLease;
     private final Location origin;
     private final Location cursorOrigin;
     private final Quaternionf basis;
@@ -59,12 +63,14 @@ final class PacketVirtualCamera implements AutoCloseable {
      * @param geometry menu plane
      * @param definition camera and rendering configuration
      * @param router shared backend input router
+     * @param hudTracker optional shared HUD observer
      */
-    PacketVirtualCamera(Player viewer, CanvasGeometry geometry, DisplayMenuDefinition definition, PacketSceneInputRouter router) {
+    PacketVirtualCamera(Player viewer, CanvasGeometry geometry, DisplayMenuDefinition definition, PacketSceneInputRouter router, PacketHudTracker hudTracker) {
         this.viewer = viewer;
         this.geometry = geometry;
         this.definition = definition;
         this.router = router;
+        this.hudTracker = hudTracker;
         Vec eye = geometry.center().add(geometry.normal().scale(definition.camera().distance()));
         this.origin = new Location(viewer.getWorld(), eye.x(), eye.y(), eye.z(), 0, 0);
         Vec center = geometry.center();
@@ -117,9 +123,22 @@ final class PacketVirtualCamera implements AutoCloseable {
             PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
                     new WrapperPlayServerSetPassengers(mount.getEntityId(), new int[]{viewer.getEntityId()}));
         }
+        activateHud();
         // Mark before sending so failure cleanup also handles a partially accepted camera packet.
         cameraSent = true;
         PacketEvents.getAPI().getPlayerManager().sendPacket(viewer, new WrapperPlayServerCamera(camera.getEntityId()));
+    }
+
+    /** Masks configured overlays on the client without changing actual HUD ownership or game state. */
+    private void activateHud() {
+        var policy = definition.hud();
+        if (!policy.hideActionBar() && !policy.hideTitles() && !policy.tracked()) return;
+        var user = PacketEvents.getAPI().getPlayerManager().getUser(viewer);
+        if (user == null) throw new IllegalStateException("HUD viewer connection unavailable");
+        if (policy.tracked() && hudTracker != null) hudLease = hudTracker.open(user, policy);
+        // These are transient texts, not persistent overlays. Do not replay old text on release.
+        if (policy.hideActionBar()) user.sendPacketSilently(new WrapperPlayServerActionBar(net.kyori.adventure.text.Component.empty()));
+        if (policy.hideTitles()) user.sendPacketSilently(new WrapperPlayServerClearTitles(false));
     }
 
     /** @return a tracked cursor using the configured primitive style */
@@ -304,9 +323,11 @@ final class PacketVirtualCamera implements AutoCloseable {
             }
         } finally {
             try {
+                if (hudLease != null) failure = cleanupStep(failure, hudLease::close);
                 if (input != null) failure = cleanupStep(failure, () -> router.detach(viewer.getUniqueId(), input));
             } finally {
                 handles.clear();
+                hudLease = null;
                 cursor = null;
                 mount = null;
                 input = null;

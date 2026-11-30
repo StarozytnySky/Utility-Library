@@ -108,9 +108,15 @@ final class DisplayMenuYamlTest {
      */
     @Test
     void compilesFallbackAndHud() throws InvalidConfigurationException {
-        var definition = compile(VALID + "Fallback:\n  Strategies: [KEYBOARD_SCENE, PLAYER_VIEW]\nHUD:\n  Hide_Action_Bar: true\n");
+        var definition = compile(VALID + "Fallback:\n  Strategies: [KEYBOARD_SCENE, PLAYER_VIEW]\nHUD:\n  Hide_Action_Bar: true\n  Hide_Titles: true\n  Hide_Sidebar: true\n  Hide_Boss_Bars: true\n");
         assertEquals(java.util.List.of(DisplayFallback.KEYBOARD_SCENE, DisplayFallback.PLAYER_VIEW), definition.fallback());
-        assertTrue(definition.hideActionBar());
+        assertTrue(definition.hud().hideActionBar());
+        assertTrue(definition.hud().hideTitles());
+        assertTrue(definition.hud().hideSidebar());
+        assertTrue(definition.hud().hideBossBars());
+        assertTrue(definition.hud().tracked());
+        assertEquals(DisplayHudDefinition.NONE, compile(VALID).hud());
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "HUD:\n  Hide_Sidebar: invalid\n"));
         assertFalse(DisplayOpenResult.BEDROCK_CLIENT.retryable());
         assertFalse(DisplayOpenResult.PERMISSION_DENIED.retryable());
         assertFalse(DisplayOpenResult.CLEANUP_FAILED.retryable());
