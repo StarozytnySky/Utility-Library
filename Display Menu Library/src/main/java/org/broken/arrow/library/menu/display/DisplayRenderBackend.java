@@ -69,6 +69,12 @@ public interface DisplayRenderBackend extends AutoCloseable {
          */
         default void cursor(double x, double y) { }
 
+        /** @param component component key of an accepted click; implementations may show a short visual pulse */
+        default void press(String component) { }
+
+        /** Advances optional decorative animations using the existing shared runtime ticker. */
+        default void tickVisuals() { }
+
         /** Clears pending view-specific gestures before a compatible scene transition. */
         default void resetGestures() { }
 

@@ -5,12 +5,15 @@ import com.github.retrooper.packetevents.protocol.player.ClientVersion;
 import com.github.retrooper.packetevents.protocol.ConnectionState;
 import com.github.retrooper.packetevents.util.PEVersion;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
+import com.github.retrooper.packetevents.protocol.entity.data.EntityData;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
 import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import org.broken.arrow.library.menu.core.CanvasGeometry;
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
 import org.broken.arrow.library.menu.core.CanvasGeometry.Vec;
+import org.broken.arrow.library.menu.core.FieldDelta;
+import org.broken.arrow.library.menu.core.MenuMotion;
 import org.broken.arrow.library.menu.display.DisplayFrame;
 import org.broken.arrow.library.menu.display.DisplayMenuDefinition;
 import org.broken.arrow.library.menu.display.DisplayFrame.Primitive;
@@ -32,6 +35,9 @@ import org.joml.Vector3f;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -126,7 +132,11 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
         private final PacketVirtualCamera camera;
         private final Map<String, Handle> handles = new LinkedHashMap<>();
         private final Map<String, BlockData> blockStates = new HashMap<>();
+        private final Set<Handle> animated = new LinkedHashSet<>();
+        private long visualTick;
         private String hovered;
+        private String pressed;
+        private long pressedUntil;
         private boolean closed;
 
         /**
@@ -163,6 +173,11 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
         @Override
         public void renderScroll(DisplayFrame frame, String area, int duration) {
             if (closed) throw new IllegalStateException("Display scene is closed");
+            if (pressed != null) {
+                Primitive block = frame.primitives().get(pressed + "/block");
+                Primitive text = frame.primitives().get(pressed + "/text");
+                if ((block == null || block.pressedBlock().isBlank()) && (text == null || text.pressedTextStyle() == null)) clearPressed();
+            }
             List<Integer> removed = new ArrayList<>();
             for (var entry : handles.entrySet()) {
                 Primitive replacement = frame.primitives().get(entry.getKey());
@@ -173,7 +188,9 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
             destroy(removed.stream().mapToInt(Integer::intValue).toArray());
             handles.entrySet().removeIf(entry -> {
                 Primitive replacement = frame.primitives().get(entry.getKey());
-                return replacement == null || replacement.kind() != entry.getValue().primitive.kind();
+                boolean remove = replacement == null || replacement.kind() != entry.getValue().primitive.kind();
+                if (remove) animated.remove(entry.getValue());
+                return remove;
             });
             for (var entry : frame.primitives().entrySet()) {
                 String key = entry.getKey();
@@ -184,23 +201,26 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
                     handle = new Handle(display, primitive);
                     // Track before sending so a partial spawn can be removed during error cleanup.
                     handles.put(key, handle);
-                    configure(display, primitive);
+                    updateMotion(handle, primitive, true);
+                    configure(display, primitive, handle.pose);
                     spawn(display);
-                    metadata(display);
+                    metadata(handle, true);
                 } else if (!handle.primitive.equals(primitive)) {
                     boolean moving = duration > 0 && (key.startsWith("entry/" + area + "/") || key.equals("scroll/" + area + "/thumb"))
                             && (!handle.primitive.bounds().equals(primitive.bounds()) || !handle.primitive.transform().equals(primitive.transform()));
+                    updateMotion(handle, primitive, false);
                     handle.entity.setInterpolationDuration(moving ? duration : 0);
                     handle.entity.setInterpolationDelay(0);
-                    configure(handle.entity, primitive);
-                    metadata(handle.entity);
+                    if (moving) handle.suspendedUntil = visualTick + duration;
+                    configure(handle.entity, primitive, handle.pose);
+                    metadata(handle, moving);
                     handle.primitive = primitive;
                 }
             }
         }
 
         /**
-         * Updates only the previously hovered and newly hovered backgrounds.
+         * Updates only the visual primitives of the old and new hovered targets.
          * @param component hovered component key, or null
          */
         @Override
@@ -208,19 +228,96 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
             if (closed || Objects.equals(hovered, component)) return;
             String previous = hovered;
             hovered = component;
-            updateBackground(previous);
-            updateBackground(component);
+            updateAppearance(previous);
+            updateAppearance(component);
         }
 
-        /** @param component component key whose block state may need to change */
-        private void updateBackground(String component) {
+        /**
+         * Updates the existing block and text entities without changing the action hitbox or identity.
+         * @param component component key whose state may need to change
+         */
+        private void updateAppearance(String component) {
             if (component == null) return;
-            Handle handle = handles.get(component + "/block");
-            if (handle == null || !(handle.entity instanceof BlockDisplay block) || handle.primitive.hoverBlock().isBlank()) return;
-            BlockData desired = blockData(material(handle.primitive));
-            if (block.getBlock().equals(desired)) return;
-            block.setBlock(desired);
-            metadata(block);
+            Handle blockHandle = handles.get(component + "/block");
+            if (blockHandle != null && blockHandle.entity instanceof BlockDisplay block && (!blockHandle.primitive.hoverBlock().isBlank() || !blockHandle.primitive.pressedBlock().isBlank())) {
+                BlockData desired = blockData(material(blockHandle.primitive));
+                if (!block.getBlock().equals(desired)) {
+                    block.setBlock(desired);
+                    metadata(blockHandle, false);
+                }
+            }
+            Handle textHandle = handles.get(component + "/text");
+            if (textHandle != null && (textHandle.primitive.hoverTextStyle() != null || textHandle.primitive.pressedTextStyle() != null)) {
+                textHandle.entity.setInterpolationDuration(0);
+                configure(textHandle.entity, textHandle.primitive, textHandle.pose);
+                metadata(textHandle, false);
+            }
+        }
+
+        /**
+         * Shows a short pulse for an authorized click, without delaying its business action.
+         * @param component accepted target key
+         */
+        @Override
+        public void press(String component) {
+            Handle block = handles.get(component + "/block");
+            Handle text = handles.get(component + "/text");
+            if ((block == null || block.primitive.pressedBlock().isBlank()) && (text == null || text.primitive.pressedTextStyle() == null)) return;
+            clearPressed();
+            pressed = component;
+            pressedUntil = visualTick + (block == null ? text : block).primitive.node().appearance().pressTicks();
+            updateAppearance(component);
+        }
+
+        /** Clears the accepted-click appearance without changing hover or gameplay state. */
+        private void clearPressed() {
+            if (pressed == null) return;
+            String previous = pressed;
+            pressed = null;
+            updateAppearance(previous);
+        }
+
+        /**
+         * Preserves an unchanged animation timeline across data refreshes and retained-cell scrolling.
+         * @param handle retained or newly allocated entity handle
+         * @param primitive next visible primitive
+         * @param initial whether the handle is newly allocated
+         */
+        private void updateMotion(Handle handle, Primitive primitive, boolean initial) {
+            MenuMotion next = primitive.kind() == DisplayFrame.PrimitiveKind.ITEM ? primitive.node().appearance().motion() : null;
+            if (!initial && Objects.equals(handle.motion, next)) return;
+            animated.remove(handle);
+            handle.motion = next;
+            handle.motionStart = visualTick;
+            handle.nextSample = visualTick + (next == null ? 0 : next.updateTicks());
+            handle.pose = next == null ? MenuMotion.Pose.IDENTITY : next.sample(0);
+            if (next != null && next.animated()) animated.add(handle);
+        }
+
+        /** Samples only visible animated handles, using native interpolation between bounded samples. */
+        @Override
+        public void tickVisuals() {
+            if (closed) return;
+            visualTick++;
+            if (pressed != null && visualTick >= pressedUntil) clearPressed();
+            if (animated.isEmpty()) return;
+            for (Iterator<Handle> it = animated.iterator(); it.hasNext();) {
+                Handle handle = it.next();
+                if (visualTick < handle.nextSample || visualTick < handle.suspendedUntil) continue;
+                MenuMotion motion = handle.motion;
+                long elapsed = visualTick - handle.motionStart;
+                var pose = motion.sample(elapsed);
+                handle.nextSample = visualTick + motion.updateTicks();
+                if (!pose.equals(handle.pose)) {
+                    handle.pose = pose;
+                    handle.entity.setInterpolationDuration(motion.updateTicks());
+                    handle.entity.setInterpolationDelay(0);
+                    configure(handle.entity, handle.primitive, pose);
+                    // The client must receive the interpolation-start field even when its value is unchanged.
+                    metadata(handle, true);
+                }
+                if (motion.finished(elapsed)) it.remove();
+            }
         }
 
         /**
@@ -228,6 +325,7 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
          * @return block state corresponding to current hover state
          */
         private String material(Primitive primitive) {
+            if (primitive.component().equals(pressed) && !primitive.pressedBlock().isBlank()) return primitive.pressedBlock();
             return primitive.component().equals(hovered) && !primitive.hoverBlock().isBlank() ? primitive.hoverBlock() : primitive.block();
         }
 
@@ -254,14 +352,23 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
          * Applies metadata through the modern Paper API; no version-specific metadata indices are embedded.
          * @param entity unspawned entity serving as a metadata builder
          * @param primitive visual descriptor
+         * @param pose optional relative passive-model animation pose
          */
-        private void configure(Display entity, Primitive primitive) {
-            entity.setBillboard(Display.Billboard.FIXED);
-            entity.setBrightness(new Display.Brightness(canvas.blockLight(), canvas.skyLight()));
-            entity.setViewRange(canvas.viewRange());
-            // Zero culling dimensions disable the default narrow culling box for translated display models.
-            entity.setDisplayWidth(0);
-            entity.setDisplayHeight(0);
+        private void configure(Display entity, Primitive primitive, MenuMotion.Pose pose) {
+            var nativeStyle = primitive.node().appearance().nativeStyle();
+            entity.setBillboard(Display.Billboard.valueOf(nativeStyle.billboard().name()));
+            entity.setBrightness(switch (nativeStyle.lighting()) {
+                case CANVAS -> new Display.Brightness(canvas.blockLight(), canvas.skyLight());
+                case NATURAL -> null;
+                case CUSTOM -> new Display.Brightness(nativeStyle.blockLight(), nativeStyle.skyLight());
+            });
+            entity.setViewRange(nativeStyle.viewRange() == null ? canvas.viewRange() : nativeStyle.viewRange());
+            entity.setDisplayWidth(nativeStyle.cullWidth());
+            entity.setDisplayHeight(nativeStyle.cullHeight());
+            entity.setShadowRadius(nativeStyle.shadowRadius());
+            entity.setShadowStrength(nativeStyle.shadowStrength());
+            entity.setGlowing(nativeStyle.glowing());
+            entity.setGlowColorOverride(nativeStyle.glowRgb() == null ? null : Color.fromRGB(nativeStyle.glowRgb()));
             Rect r = primitive.bounds();
             double depth = primitive.node().layer() * canvas.layerStep();
             double sx = canvas.width() / canvas.logicalWidth();
@@ -275,8 +382,10 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
                 point = transformedPoint(primitive, r.x(), r.y() + r.height(), depth);
                 scale = new Vector3f((float) (r.width() * sx * localScale), (float) (r.height() * sy * localScale), (float) primitive.node().thickness());
             } else if (entity instanceof TextDisplay text) {
-                var style = primitive.node().text();
-                text.text(primitive.text());
+                boolean hover = primitive.component().equals(hovered) && primitive.hoverTextStyle() != null;
+                boolean press = primitive.component().equals(pressed) && primitive.pressedTextStyle() != null;
+                var style = press ? primitive.pressedTextStyle() : hover ? primitive.hoverTextStyle() : primitive.textStyle();
+                text.text(press ? primitive.pressedText() : hover ? primitive.hoverText() : primitive.text());
                 text.setLineWidth(style.lineWidth());
                 text.setDefaultBackground(false);
                 text.setBackgroundColor(Color.fromARGB(style.backgroundArgb()));
@@ -294,9 +403,9 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
                 var style = primitive.node().item();
                 item.setItemStack(primitive.item());
                 item.setItemDisplayTransform(style.transform());
-                float itemScale = (float) (Math.min(r.width() * sx, r.height() * sy) * style.scale() * localScale);
-                rotation.rotateYXZ((float) Math.toRadians(style.yaw()), (float) Math.toRadians(style.pitch()), (float) Math.toRadians(style.roll()));
-                point = transformedPoint(primitive, r.x() + r.width() * .5, r.y() + r.height() * .5, depth + itemScale * .5);
+                float itemScale = (float) (Math.min(r.width() * sx, r.height() * sy) * style.scale() * localScale * pose.scale());
+                rotation.rotateYXZ((float) Math.toRadians(style.yaw() + pose.yaw()), (float) Math.toRadians(style.pitch()), (float) Math.toRadians(style.roll()));
+                point = transformedPoint(primitive, r.x() + r.width() * .5, r.y() + r.height() * .5 + pose.offsetY(), depth + itemScale * .5);
                 scale = new Vector3f(itemScale, itemScale, itemScale);
             } else throw new IllegalArgumentException("Unsupported display type");
             entity.setTransformation(new Transformation(vector(point.subtract(geometry.center())), rotation, scale, new Quaternionf()));
@@ -322,10 +431,32 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
                     SpigotConversionUtil.fromBukkitLocation(origin), 0, 0, null));
         }
 
-        /** @param entity unspawned display whose metadata changed */
-        private void metadata(Display entity) {
-            PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
-                    new WrapperPlayServerEntityMetadata(entity.getEntityId(), SpigotConversionUtil.getEntityMetadata(entity)));
+        /**
+         * Sends only changed metadata fields for ordinary updates; initial and interpolation frames retain the full snapshot.
+         * PacketEvents supplies the authoritative field indices, including reset-to-default values.
+         * @param handle current virtual entity and previously submitted complete metadata
+         * @param full whether to preserve all fields (including native interpolation restart)
+         */
+        private void metadata(Handle handle, boolean full) {
+            List<EntityData<?>> current = SpigotConversionUtil.getEntityMetadata(handle.entity);
+            List<EntityData<?>> delta = full ? current : FieldDelta.between(handle.metadata, current, EntityData::getIndex, PacketScene::equivalent);
+            if (!delta.isEmpty()) PacketEvents.getAPI().getPlayerManager().sendPacket(viewer,
+                    new WrapperPlayServerEntityMetadata(handle.entity.getEntityId(), delta));
+            handle.metadata = List.copyOf(current);
+        }
+
+        /**
+         * Compares immutable scalar and component values; unknown protocol objects are conservatively resent.
+         * @param before prior metadata field
+         * @param after current metadata field
+         * @return whether the field is safely known to be unchanged
+         */
+        private static boolean equivalent(EntityData<?> before, EntityData<?> after) {
+            if (!Objects.equals(before.getType(), after.getType())) return false;
+            Object a = before.getValue(), b = after.getValue();
+            if (a == null || b == null) return a == b;
+            return (a instanceof Number || a instanceof Boolean || a instanceof String || a instanceof Enum<?>
+                    || a instanceof net.kyori.adventure.text.Component) && Objects.equals(a, b);
         }
 
         /** @param ids virtual protocol IDs to remove in one packet */
@@ -350,9 +481,12 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
         @Override
         public void cursor(double x, double y) { if (camera != null) camera.cursor(x, y); }
 
-        /** Clears pending input without destroying the compatible scene. */
+        /** Clears pending input and accepted-click appearance without destroying the compatible scene. */
         @Override
-        public void resetGestures() { if (camera != null) camera.resetGestures(); }
+        public void resetGestures() {
+            clearPressed();
+            if (camera != null) camera.resetGestures();
+        }
 
         /** Restores the camera first, then removes all virtual menu entities. */
         @Override
@@ -362,7 +496,7 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
             try { if (camera != null) camera.close(); }
             finally {
                 try { destroy(handles.values().stream().mapToInt(handle -> handle.entity.getEntityId()).toArray()); }
-                finally { handles.clear(); blockStates.clear(); hovered = null; }
+                finally { handles.clear(); animated.clear(); blockStates.clear(); hovered = null; pressed = null; }
             }
         }
 
@@ -377,6 +511,10 @@ public final class PacketDisplayBackend implements DisplayRenderBackend {
     private static final class Handle {
         private final Display entity;
         private Primitive primitive;
+        private List<EntityData<?>> metadata = List.of();
+        private MenuMotion motion;
+        private MenuMotion.Pose pose = MenuMotion.Pose.IDENTITY;
+        private long motionStart, nextSample, suspendedUntil;
 
         /**
          * @param entity unspawned metadata builder

@@ -1,5 +1,6 @@
 package org.broken.arrow.library.menu.display;
 
+import org.broken.arrow.library.menu.core.MenuMotion;
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
 import org.broken.arrow.library.menu.core.MenuData;
 import org.broken.arrow.library.menu.core.PlaneTransform;
@@ -80,7 +81,7 @@ public final class DisplayMenuYaml {
      */
     public static DisplayMenuDefinition compile(String id, ConfigurationSection root, DisplaySchemaRegistry schema) {
         java.util.Objects.requireNonNull(schema);
-        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas", "Variables", "Update", "Async_Provider", "Events", "Bindings");
+        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas", "Variables", "Update", "Async_Provider", "Events", "Bindings", "Themes", "Theme", "Styles", "Max_Animated_Entities");
         root = expandTemplates(root, schema);
         ConfigurationSection c = section(root, "Canvas");
         keys(c, "Width", "Height", "World_Width", "World_Height", "Distance", "Layer_Step", "View_Range", "Block_Light", "Sky_Light");
@@ -134,7 +135,7 @@ public final class DisplayMenuYaml {
         }
         DisplayHudDefinition hud = hud(root);
         return new DisplayMenuDefinition(id, bool(root, "Enabled", false), string(root, "Permission", ""), canvas, input,
-                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""), data(root), areas, variables(root), refreshPolicy(root), string(root, "Async_Provider", ""), events(root, false), bindings(root));
+                nodes, grid, integer(root, "Max_Entities", 128), integer(root, "Max_Animated_Entities", 24), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""), data(root), areas, variables(root), refreshPolicy(root), string(root, "Async_Provider", ""), events(root, false), bindings(root));
     }
 
     /**
@@ -260,7 +261,7 @@ public final class DisplayMenuYaml {
             boolean viewport = type.equalsIgnoreCase("VIEWPORT");
             if (viewport) keys(n, "Enabled", "Type", "Area", "X", "Y", "Width", "Height", "Permission", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height");
             else if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Visibility");
-            else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value", "Actions", "Area", "Visibility", "Requirements", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Events");
+            else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value", "Actions", "Area", "Visibility", "Requirements", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Min_Width", "Max_Width", "Min_Height", "Max_Height", "Transform", "Events", "Display", "States", "Selected_When", "Loading_When", "Motion", "Press_Ticks");
             if (!bool(n, "Enabled", true)) continue;
             Box box = new Box(length(n, "X", new Length(0, false)), length(n, "Y", new Length(0, false)),
                     length(n, "Width", null), length(n, "Height", null), number(n, "Margin", 0),
@@ -346,14 +347,7 @@ public final class DisplayMenuYaml {
     private static Style style(ConfigurationSection n, Kind kind, List<MenuData.Condition> visibility) {
         TextStyle text = null;
         if (kind == Kind.LABEL || kind == Kind.BUTTON) {
-            ConfigurationSection t = section(n, "Text");
-            keys(t, "Lines", "Scale", "Line_Width", "Background", "Opacity", "Shadow", "See_Through", "Alignment", "Offset_Y");
-            Object rawLines = t.get("Lines");
-            if (!(rawLines instanceof List<?> lines) || lines.stream().anyMatch(line -> !(line instanceof String))) throw invalid(t, "Lines", "expected list of strings");
-            text = new TextStyle(String.join("\n", t.getStringList("Lines")), (float) number(t, "Scale", 2),
-                    integer(t, "Line_Width", 200), color(t, "Background", "#00000000"), integer(t, "Opacity", 255),
-                    bool(t, "Shadow", true), bool(t, "See_Through", false),
-                    enumeration(t, "Alignment", TextDisplay.TextAlignment.class, TextDisplay.TextAlignment.CENTER), number(t, "Offset_Y", 0));
+            text = textStyle(section(n, "Text"), null);
         } else if (n.contains("Text")) throw invalid(n, "Text", "not supported for this component");
         ItemStyle item = null;
         if (kind == Kind.ITEM) {
@@ -372,7 +366,97 @@ public final class DisplayMenuYaml {
         if (kind != Kind.BUTTON && (!hover.isBlank() || !disabled.isBlank())) throw invalid(n, "Hover_Block", "only buttons have states");
         Action action = action(n);
         return new Style(kind, integer(n, "Layer", 1), string(n, "Interaction_Permission", ""),
-                block, hover, disabled, number(n, "Thickness", .003), text, item, action, visibility, conditions(n, "Requirements"), events(n, true), "");
+                block, hover, disabled, number(n, "Thickness", .003), text, item, action, visibility, conditions(n, "Requirements"), events(n, true), "", appearance(n, text));
+    }
+
+    /**
+     * Parses a text style or a partial state override using the same validation rules.
+     * @param t text properties
+     * @param base inherited text style, or null for a full declaration
+     * @return validated complete text style
+     */
+    private static TextStyle textStyle(ConfigurationSection t, TextStyle base) {
+        keys(t, "Lines", "Scale", "Line_Width", "Background", "Opacity", "Shadow", "See_Through", "Alignment", "Offset_Y");
+        String text = base == null ? "" : base.text();
+        if (base == null || t.contains("Lines")) {
+            Object rawLines = t.get("Lines");
+            if (!(rawLines instanceof List<?> lines) || lines.stream().anyMatch(line -> !(line instanceof String))) throw invalid(t, "Lines", "expected list of strings");
+            text = String.join("\n", t.getStringList("Lines"));
+        }
+        return new TextStyle(text, (float) number(t, "Scale", base == null ? 2 : base.scale()),
+                integer(t, "Line_Width", base == null ? 200 : base.lineWidth()),
+                t.contains("Background") ? color(t, "Background", "#00000000") : base == null ? 0 : base.backgroundArgb(),
+                integer(t, "Opacity", base == null ? 255 : base.opacity()),
+                bool(t, "Shadow", base == null || base.shadow()), bool(t, "See_Through", base != null && base.seeThrough()),
+                enumeration(t, "Alignment", TextDisplay.TextAlignment.class, base == null ? TextDisplay.TextAlignment.CENTER : base.alignment()),
+                number(t, "Offset_Y", base == null ? 0 : base.offsetY()));
+    }
+
+    /**
+     * Compiles visual-only properties and state variants, independently from permission and action settings.
+     * @param n component declaration
+     * @param text base text style, if present
+     * @return immutable appearance descriptor
+     */
+    private static DisplayAppearance appearance(ConfigurationSection n, TextStyle text) {
+        var nativeStyle = DisplayAppearance.Native.defaults();
+        if (n.contains("Display")) {
+            var d = section(n, "Display");
+            keys(d, "Lighting", "Block_Light", "Sky_Light", "View_Range", "Billboard", "Shadow_Radius", "Shadow_Strength", "Cull_Width", "Cull_Height", "Glowing", "Glow_Color");
+            Integer rgb = null;
+            if (d.contains("Glow_Color")) {
+                String value = string(d, "Glow_Color", "");
+                if (!value.matches("#[0-9a-fA-F]{6}")) throw invalid(d, "Glow_Color", "expected #RRGGBB");
+                rgb = Integer.parseInt(value.substring(1), 16);
+            }
+            nativeStyle = new DisplayAppearance.Native(enumeration(d, "Lighting", DisplayAppearance.Lighting.class, DisplayAppearance.Lighting.CANVAS),
+                    integer(d, "Block_Light", 15), integer(d, "Sky_Light", 15), d.contains("View_Range") ? (float) number(d, "View_Range", 1) : null,
+                    enumeration(d, "Billboard", DisplayAppearance.Billboard.class, DisplayAppearance.Billboard.FIXED),
+                    (float) number(d, "Shadow_Radius", 0), (float) number(d, "Shadow_Strength", 1),
+                    (float) number(d, "Cull_Width", 0), (float) number(d, "Cull_Height", 0), bool(d, "Glowing", false), rgb);
+        }
+        Map<DisplayAppearance.State, DisplayAppearance.Variant> states = new LinkedHashMap<>();
+        if (n.contains("States")) {
+            var group = section(n, "States");
+            keys(group, "HOVER", "PRESSED", "DISABLED", "SELECTED", "LOADING");
+            for (var state : DisplayAppearance.State.values()) if (group.contains(state.name())) {
+                var v = section(group, state.name());
+                keys(v, "Block", "Text");
+                if (v.contains("Text") && text == null) throw invalid(v, "Text", "component has no text primitive");
+                states.put(state, new DisplayAppearance.Variant(block(v, "Block", ""), v.contains("Text") ? textStyle(section(v, "Text"), text) : null));
+            }
+        }
+        MenuMotion motion = null;
+        if (n.contains("Motion")) {
+            var m = section(n, "Motion");
+            keys(m, "Enabled", "Preset", "Period_Ticks", "Update_Ticks", "Amplitude", "Loop", "Keyframes");
+            if (bool(m, "Enabled", true)) {
+                var preset = enumeration(m, "Preset", MenuMotion.Preset.class, null);
+                motion = new MenuMotion(preset, integer(m, "Period_Ticks", 80), integer(m, "Update_Ticks", 4),
+                        number(m, "Amplitude", switch (preset) { case SPIN -> 360; case PULSE -> .15; case FLOAT -> 8; case KEYFRAME -> 0; }), bool(m, "Loop", true), keyframes(m));
+            }
+        }
+        return new DisplayAppearance(nativeStyle, states, conditions(n, "Selected_When"), conditions(n, "Loading_When"), motion, integer(n, "Press_Ticks", 3));
+    }
+
+    /**
+     * Reads ordered named keyframes with explicit ticks and bounded model poses.
+     * @param motion motion settings
+     * @return immutable timeline, or an empty list for a preset
+     */
+    private static List<MenuMotion.Keyframe> keyframes(ConfigurationSection motion) {
+        if (!motion.contains("Keyframes")) return List.of();
+        var group = section(motion, "Keyframes");
+        if (group.getKeys(false).size() > 32) throw invalid(group, "Keyframes", "too many keyframes");
+        List<MenuMotion.Keyframe> frames = new ArrayList<>();
+        for (String id : group.getKeys(false)) {
+            var frame = section(group, id);
+            keys(frame, "Tick", "Scale", "Offset_Y", "Yaw", "Easing");
+            frames.add(new MenuMotion.Keyframe(integer(frame, "Tick", -1),
+                    new MenuMotion.Pose(number(frame, "Scale", 1), number(frame, "Offset_Y", 0), number(frame, "Yaw", 0)),
+                    enumeration(frame, "Easing", MenuMotion.Easing.class, MenuMotion.Easing.LINEAR)));
+        }
+        return List.copyOf(frames);
     }
 
     /**
@@ -522,11 +606,133 @@ public final class DisplayMenuYaml {
         YamlConfiguration copy = new YamlConfiguration();
         int[] count = {0};
         for (String key : root.getKeys(false)) {
-            if (key.equals("Templates")) continue;
+            if (List.of("Templates", "Themes", "Theme", "Styles").contains(key)) continue;
             Object raw = root.get(key);
             write(copy, key, raw instanceof ConfigurationSection child ? expand(child, templates, schema, 0, count) : raw);
         }
+        applyStyles(root, copy, templates, schema, count);
         return copy;
+    }
+
+    /**
+     * Applies theme defaults and named visual styles after template expansion; explicit component values win.
+     * @param source original configuration containing style definitions
+     * @param copy expanded configuration
+     * @param templates named component templates
+     * @param schema trusted schema registry
+     * @param count shared compilation budget
+     */
+    private static void applyStyles(ConfigurationSection source, ConfigurationSection copy, ConfigurationSection templates, DisplaySchemaRegistry schema, int[] count) {
+        Map<String, Map<String, Object>> defaults = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> styles = new LinkedHashMap<>();
+        if (source.contains("Theme")) {
+            var theme = section(section(source, "Themes"), string(source, "Theme", ""));
+            keys(theme, "Defaults", "Styles");
+            if (theme.contains("Defaults")) readStyles(section(theme, "Defaults"), defaults, templates, schema, count);
+            if (theme.contains("Styles")) readStyles(section(theme, "Styles"), styles, templates, schema, count);
+        }
+        if (source.contains("Styles")) readStyles(section(source, "Styles"), styles, templates, schema, count);
+        Map<String, Map<String, Object>> compiled = new LinkedHashMap<>();
+        for (String name : styles.keySet()) resolveStyle(name, styles, compiled, new java.util.HashSet<>());
+        for (String kind : defaults.keySet()) {
+            Kind.valueOf(kind);
+            validateVisual(defaults.get(kind), false);
+        }
+        styleTree(section(copy, "Components"), defaults, compiled, count, 0);
+        if (copy.contains("Grid")) styleTree(section(section(copy, "Grid"), "Template"), defaults, compiled, count, 0);
+        if (copy.contains("Data_Areas")) {
+            var areas = section(copy, "Data_Areas");
+            for (String id : areas.getKeys(false)) styleTree(section(section(section(areas, id), "Grid"), "Template"), defaults, compiled, count, 0);
+        }
+    }
+
+    /**
+     * Reads bounded named style declarations, merging local overrides into the selected theme.
+     * @param group style declarations
+     * @param target accumulated style maps
+     * @param templates component templates
+     * @param schema trusted extensions
+     * @param count compilation budget
+     */
+    @SuppressWarnings("unchecked")
+    private static void readStyles(ConfigurationSection group, Map<String, Map<String, Object>> target, ConfigurationSection templates, DisplaySchemaRegistry schema, int[] count) {
+        if (group.getKeys(false).size() > 128) throw invalid(group, "Styles", "too many styles");
+        for (String name : group.getKeys(false)) {
+            if (!name.matches("[A-Za-z0-9_-]{1,64}")) throw invalid(group, name, "invalid style identifier");
+            var value = expand(section(group, name), templates, schema, 0, count);
+            validateVisual(value, true);
+            target.put(name, (Map<String, Object>) merge(target.get(name), value));
+        }
+        if (target.size() > 128) throw invalid(group, "Styles", "too many combined styles");
+    }
+
+    /**
+     * Restricts reusable appearance declarations to visual properties, never actions or permissions.
+     * @param properties expanded properties
+     * @param inheritance whether an Extends key is allowed
+     */
+    private static void validateVisual(Map<String, Object> properties, boolean inheritance) {
+        for (String key : properties.keySet()) if (!List.of("Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Display", "States", "Motion", "Press_Ticks").contains(key)
+                && !(inheritance && key.equals("Extends"))) throw new IllegalArgumentException("Non-visual style property: " + key);
+    }
+
+    /**
+     * Resolves a style inheritance chain and rejects missing names and cycles.
+     * @param name style identifier
+     * @param styles original declarations
+     * @param compiled completed styles
+     * @param visiting current inheritance chain
+     * @return flattened visual properties
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> resolveStyle(String name, Map<String, Map<String, Object>> styles, Map<String, Map<String, Object>> compiled, java.util.Set<String> visiting) {
+        if (compiled.containsKey(name)) return compiled.get(name);
+        if (!visiting.add(name) || visiting.size() > 16 || !styles.containsKey(name)) throw new IllegalArgumentException("Invalid or cyclic visual style: " + name);
+        Map<String, Object> own = new LinkedHashMap<>(styles.get(name));
+        Object parent = own.remove("Extends");
+        Map<String, Object> result = own;
+        if (parent != null) {
+            if (!(parent instanceof String parentName)) throw new IllegalArgumentException("Extends requires a style name");
+            result = (Map<String, Object>) merge(resolveStyle(parentName, styles, compiled, visiting), own);
+        }
+        visiting.remove(name);
+        compiled.put(name, result);
+        return result;
+    }
+
+    /**
+     * Resolves visual inheritance only within component trees, never arbitrary configuration sections.
+     * @param tree component group
+     * @param defaults selected theme defaults by component kind
+     * @param styles flattened reusable styles
+     * @param count shared expansion counter
+     * @param depth component nesting depth
+     */
+    @SuppressWarnings("unchecked")
+    private static void styleTree(ConfigurationSection tree, Map<String, Map<String, Object>> defaults, Map<String, Map<String, Object>> styles, int[] count, int depth) {
+        if (depth > 16) throw invalid(tree, "Components", "style tree depth exceeded");
+        for (String id : List.copyOf(tree.getKeys(false))) {
+            var node = section(tree, id);
+            String kind = string(node, "Type", "").toUpperCase(Locale.ROOT);
+            if (kind.equals("AREA")) {
+                if (bool(node, "Enabled", true)) styleTree(section(node, "Components"), defaults, styles, count, depth + 1);
+                continue;
+            }
+            if (kind.equals("VIEWPORT")) continue;
+            var base = defaults.getOrDefault(kind, Map.of());
+            String named = string(node, "Use_Style", "");
+            if (!named.isEmpty() && !styles.containsKey(named)) throw invalid(node, "Use_Style", "unknown visual style");
+            if (base.isEmpty() && named.isEmpty() && !node.contains("Use_Style")) continue;
+            var own = new LinkedHashMap<String, Object>();
+            for (String key : node.getKeys(false)) if (!key.equals("Use_Style")) {
+                Object raw = node.get(key);
+                own.put(key, raw instanceof ConfigurationSection child ? expand(child, null, new DisplaySchemaRegistry(), 0, count) : raw);
+            }
+            Object combined = merge(merge(base, styles.getOrDefault(named, Map.of())), own);
+            countExpanded(combined, count, depth);
+            for (String key : List.copyOf(node.getKeys(false))) node.set(key, null);
+            ((Map<String, Object>) combined).forEach((key, value) -> write(node, key, value));
+        }
     }
 
     /**

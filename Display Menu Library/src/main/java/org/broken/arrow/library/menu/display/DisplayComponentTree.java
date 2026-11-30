@@ -62,7 +62,7 @@ public record DisplayComponentTree(Layout layout, List<Element<Style>> elements)
             }
             result.add(new Node(leaf.id(), style.kind(), leaf.bounds(), style.layer(), leaf.permissions(),
                     style.interactionPermission(), style.blockData(), style.hoverBlockData(), style.disabledBlockData(),
-                    style.thickness(), style.text(), style.item(), style.action(), style.visibility(), style.requirements(), style.events(), leaf.transform()));
+                    style.thickness(), style.text(), style.item(), style.action(), style.visibility(), style.requirements(), style.events(), leaf.transform(), style.appearance()));
         }
         return new Compiled(result, viewports);
     }
@@ -103,9 +103,10 @@ public record DisplayComponentTree(Layout layout, List<Element<Style>> elements)
      * @param requirements interaction conditions
      * @param events trusted component event bindings
      * @param viewport independent viewport name, or empty for a renderable leaf
+     * @param appearance immutable visual properties
      */
     public record Style(Kind kind, int layer, String interactionPermission, String blockData, String hoverBlockData,
-                        String disabledBlockData, double thickness, TextStyle text, ItemStyle item, Action action, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, MenuEventBindings events, String viewport) {
+                        String disabledBlockData, double thickness, TextStyle text, ItemStyle item, Action action, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, MenuEventBindings events, String viewport, DisplayAppearance appearance) {
         /**
          * Freezes condition lists for programmatic definitions.
          * @param kind component type
@@ -122,11 +123,13 @@ public record DisplayComponentTree(Layout layout, List<Element<Style>> elements)
          * @param requirements interaction conditions
          * @param events trusted component event bindings
          * @param viewport independent viewport name, or empty for an ordinary component
+         * @param appearance immutable visual properties
          */
         public Style {
             visibility = List.copyOf(visibility);
             requirements = List.copyOf(requirements);
             Objects.requireNonNull(viewport);
+            Objects.requireNonNull(appearance);
             if (viewport.isEmpty()) Objects.requireNonNull(kind);
             else if (kind != null || !viewport.matches("[a-z0-9_]{1,32}") || !visibility.isEmpty() || !requirements.isEmpty())
                 throw new IllegalArgumentException("Invalid viewport slot: " + viewport);
@@ -140,7 +143,7 @@ public record DisplayComponentTree(Layout layout, List<Element<Style>> elements)
         public static Style viewport(String area) {
             if (area == null || area.isEmpty()) throw new IllegalArgumentException("Missing viewport area");
             return new Style(null, 0, "", "", "", "", 0, null, null,
-                    new Action(ActionType.NONE, "", ""), List.of(), List.of(), MenuEventBindings.empty(), area);
+                    new Action(ActionType.NONE, "", ""), List.of(), List.of(), MenuEventBindings.empty(), area, DisplayAppearance.defaults());
         }
     }
 }

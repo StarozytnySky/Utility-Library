@@ -22,7 +22,7 @@ import java.util.Set;
 
 /** Immutable compiled display menu; coordinates are logical pixels, not inventory slots. */
 public record DisplayMenuDefinition(String id, boolean enabled, String permission, Canvas canvas,
-                                    Input input, List<Node> components, Grid grid, int maxEntities,
+                                    Input input, List<Node> components, Grid grid, int maxEntities, int maxAnimatedEntities,
                                     DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector,
                                     List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey, Data data, Map<String, Area> areas, MenuVariables variables, MenuRefreshPolicy refreshPolicy, String asyncProvider, MenuEventBindings events, Map<String, DisplayTextBinding> bindings) {
     /** Runtime-owned asynchronous snapshot state, exposed to bindings as var_async_state. */
@@ -41,6 +41,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param components static components
      * @param grid optional repeating page
      * @param maxEntities maximum visible render primitives including scene infrastructure
+     * @param maxAnimatedEntities maximum concurrently animated visible item models
      * @param camera optional detached camera settings
      * @param logOpenResult whether to log open outcomes
      * @param requireClientDetector fail closed if a Bedrock-capable bridge cannot classify the viewer
@@ -56,7 +57,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param bindings registered plain-text providers
      */
     public DisplayMenuDefinition {
-        if (id == null || id.isBlank() || maxEntities < 1 || maxEntities > 512)
+        if (id == null || id.isBlank() || maxEntities < 1 || maxEntities > 512 || maxAnimatedEntities < 0 || maxAnimatedEntities > 128)
             throw new IllegalArgumentException("Invalid menu ID or entity budget");
         Objects.requireNonNull(permission);
         Objects.requireNonNull(canvas);
@@ -98,10 +99,12 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         validateNodes(components, canvas.logicalWidth(), canvas.logicalHeight());
         validateVariables(components, variables);
         long count = camera.entityCount() + components.stream().mapToLong(Node::primitiveCount).sum();
+        long animated = animationCount(components);
         if (grid != null) {
             validateRect(grid.bounds(), canvas.logicalWidth(), canvas.logicalHeight());
             validateVariables(grid.template(), variables);
             count += grid.entityBudget();
+            animated += (long) grid.pageSize() * animationCount(grid.template());
         }
         for (var entry : areas.entrySet()) {
             String key = entry.getKey();
@@ -113,6 +116,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             for (var other : areas.entrySet()) if (!key.equals(other.getKey()) && overlaps(area.grid().bounds(), other.getValue().grid().bounds()))
                 throw new IllegalArgumentException("Overlapping data grids: " + key + "/" + other.getKey());
             count += area.grid().entityBudget();
+            animated += (long) area.grid().pageSize() * animationCount(area.grid().template());
         }
         if (!areas.isEmpty() && data.provider().isEmpty()) throw new IllegalArgumentException("Data areas require a primary provider");
         double ratioX = canvas.width() / canvas.logicalWidth(), ratioY = canvas.height() / canvas.logicalHeight();
@@ -120,7 +124,17 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
                 || grid != null && grid.template().stream().anyMatch(node -> node.transform().rotated())
                 || areas.values().stream().anyMatch(area -> area.grid().template().stream().anyMatch(node -> node.transform().rotated()))))
             throw new IllegalArgumentException("Rotated components require equal logical-to-world axis scales");
+        if (animated > maxAnimatedEntities) throw new IllegalArgumentException("Menu " + id + " exceeds animation budget: " + animated + "/" + maxAnimatedEntities);
         if (count > maxEntities) throw new IllegalArgumentException("Menu " + id + " exceeds entity budget: " + count + "/" + maxEntities);
+    }
+
+    /**
+     * Counts non-static animation declarations for the worst-case visible budget.
+     * @param nodes compiled component nodes
+     * @return maximum animated item count before viewport multiplication
+     */
+    private static long animationCount(List<Node> nodes) {
+        return nodes.stream().filter(node -> node.appearance().motion() != null && node.appearance().motion().animated()).count();
     }
 
     /**
@@ -129,7 +143,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @return definition for a single alternate attempt
      */
     public DisplayMenuDefinition withCamera(DisplayCameraDefinition replacement) {
-        return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
+        return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities, maxAnimatedEntities,
                 replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey, data, areas, variables, refreshPolicy, asyncProvider, events, bindings);
     }
 
@@ -139,7 +153,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @return definition for a single opening attempt
      */
     DisplayMenuDefinition withAsyncState(AsyncState state) {
-        return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
+        return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities, maxAnimatedEntities,
                 camera, logOpenResult, requireClientDetector, fallback, hud, backActionKey, data, areas,
                 variables.set(ASYNC_STATE, state.name()), refreshPolicy, asyncProvider, events, bindings);
     }
@@ -408,7 +422,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     /** An immutable component definition. Block data is retained as a canonical string. */
     public record Node(String id, Kind kind, Rect bounds, int layer, List<String> permissions, String interactionPermission, String blockData,
                        String hoverBlockData, String disabledBlockData, double thickness, TextStyle text,
-                       ItemStyle item, Action action, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, MenuEventBindings events, PlaneTransform transform) {
+                       ItemStyle item, Action action, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, MenuEventBindings events, PlaneTransform transform, DisplayAppearance appearance) {
         /**
          * Validates render properties and component/action compatibility.
          * @param id local component identifier
@@ -428,6 +442,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
          * @param requirements entry interaction conditions
          * @param events trusted component event bindings
          * @param transform resolved logical plane transform
+         * @param appearance immutable visual properties and states
          */
         public Node {
             if (id == null || !id.matches("[A-Za-z0-9_-]{1,64}(/[A-Za-z0-9_-]{1,64}){0,16}") || layer < 0 || layer > 63
@@ -445,6 +460,16 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             Objects.requireNonNull(action);
             Objects.requireNonNull(events);
             Objects.requireNonNull(transform);
+            Objects.requireNonNull(appearance);
+            if (kind != Kind.ITEM && appearance.motion() != null) throw new IllegalArgumentException("Only passive item models may animate: " + id);
+            if (kind != Kind.ITEM && kind != Kind.LABEL && appearance.nativeStyle().billboard() != DisplayAppearance.Billboard.FIXED)
+                throw new IllegalArgumentException("Interactive and block geometry requires FIXED billboard: " + id);
+            if (kind != Kind.BUTTON && (appearance.states().containsKey(DisplayAppearance.State.HOVER) || appearance.states().containsKey(DisplayAppearance.State.DISABLED) || appearance.states().containsKey(DisplayAppearance.State.PRESSED)))
+                throw new IllegalArgumentException("Only buttons accept hover/pressed/disabled appearance: " + id);
+            for (var variant : appearance.states().values()) {
+                if (variant.text() != null && text == null || !variant.block().isEmpty() && blockData.isEmpty())
+                    throw new IllegalArgumentException("State cannot change primitive kinds: " + id);
+            }
             if ((kind == Kind.PANEL || kind == Kind.BLOCK || kind == Kind.BUTTON) && blockData.isBlank())
                 throw new IllegalArgumentException("Missing block data: " + id);
             if ((kind == Kind.LABEL || kind == Kind.BUTTON) != (text != null)) throw new IllegalArgumentException("Invalid text component: " + id);

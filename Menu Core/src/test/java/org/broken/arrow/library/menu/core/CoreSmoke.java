@@ -39,7 +39,59 @@ public final class CoreSmoke {
         isolatedClassloader();
         actions();
         m2Closure();
+        visualMotionAndDeltas();
         System.out.println("Core checks passed: " + checks);
+    }
+
+    /** Verifies native animation timing, bounded keyframes and reset-safe metadata deltas. */
+    private static void visualMotionAndDeltas() {
+        var spin = new MenuMotion(MenuMotion.Preset.SPIN, 120, 6, 360, true, List.of());
+        check(spin.animated());
+        check(spin.sample(0).equals(MenuMotion.Pose.IDENTITY));
+        check(spin.sample(30).yaw() == 90);
+        check(spin.sample(120).equals(spin.sample(0)));
+        check(spin.sample(-1).equals(spin.sample(0)));
+        var pulse = new MenuMotion(MenuMotion.Preset.PULSE, 80, 4, .2, true, List.of());
+        check(Math.abs(pulse.sample(20).scale() - 1.2) < 1e-9);
+        check(Math.abs(pulse.sample(60).scale() - .8) < 1e-9);
+        var drift = new MenuMotion(MenuMotion.Preset.FLOAT, 80, 4, 10, true, List.of());
+        check(drift.sample(20).offsetY() == 10);
+        var initial = new MenuMotion.Keyframe(0, MenuMotion.Pose.IDENTITY, MenuMotion.Easing.LINEAR);
+        var peak = new MenuMotion.Keyframe(40, new MenuMotion.Pose(1.2, 20, 45), MenuMotion.Easing.SINE_IN_OUT);
+        var end = new MenuMotion.Keyframe(80, MenuMotion.Pose.IDENTITY, MenuMotion.Easing.SMOOTHSTEP);
+        var timeline = new MenuMotion(MenuMotion.Preset.KEYFRAME, 80, 4, 0, true, List.of(initial, peak, end));
+        check(timeline.animated());
+        check(timeline.sample(40).equals(peak.pose()));
+        check(Math.abs(timeline.sample(20).scale() - 1.1) < 1e-9);
+        check(Math.abs(timeline.sample(20).offsetY() - 10) < 1e-9);
+        check(timeline.sample(80).equals(initial.pose()));
+        check(!timeline.finished(1000));
+        var once = new MenuMotion(MenuMotion.Preset.KEYFRAME, 40, 4, 0, false, List.of(initial, peak));
+        check(once.finished(40) && once.sample(100).equals(peak.pose()));
+        check(!once.finished(39));
+        rejects(() -> new MenuMotion(MenuMotion.Preset.SPIN, 4, 4, 360, true, List.of()));
+        rejects(() -> new MenuMotion(MenuMotion.Preset.SPIN, 80, 4, 90, true, List.of()));
+        rejects(() -> new MenuMotion(MenuMotion.Preset.PULSE, 80, 4, Double.NaN, true, List.of()));
+        rejects(() -> new MenuMotion(MenuMotion.Preset.KEYFRAME, 40, 4, 0, true, List.of(initial, peak)));
+        rejects(() -> new MenuMotion(MenuMotion.Preset.KEYFRAME, 80, 4, 0, true, List.of(initial, end, peak)));
+        rejects(() -> new MenuMotion(MenuMotion.Preset.KEYFRAME, 80, 4, 0, true, List.of(initial, end, end)));
+        rejects(() -> new MenuMotion.Pose(0, 0, 0));
+        rejects(() -> new MenuMotion.Pose(1, Double.POSITIVE_INFINITY, 0));
+        rejects(() -> new MenuMotion.Pose(1, 0, 4000));
+        record Field(int index, String type, Object value) { }
+        var a = new Field(10, "flag", true);
+        var b = new Field(35, "color", 42);
+        var reset = new Field(35, "color", 0);
+        var other = new Field(90, "color", 0);
+        var previous = List.of(a, b);
+        check(FieldDelta.between(List.<Field>of(), previous, Field::index, Field::equals).equals(previous));
+        check(FieldDelta.between(previous, previous, Field::index, Field::equals).isEmpty());
+        check(FieldDelta.between(previous, List.of(a, reset), Field::index, Field::equals).equals(List.of(reset)));
+        check(FieldDelta.between(previous, List.of(b, a), Field::index, Field::equals).isEmpty());
+        check(FieldDelta.between(previous, List.of(a, other), Field::index, Field::equals).equals(List.of(a, other)));
+        check(FieldDelta.between(previous, List.of(reset), Field::index, Field::equals).equals(List.of(reset)));
+        check(FieldDelta.between(List.of(a, a), previous, Field::index, Field::equals).equals(previous));
+        check(FieldDelta.between(previous, List.of(a, a), Field::index, Field::equals).equals(List.of(a, a)));
     }
 
     /** Verifies scoped clocks, catalog publication, routing, scroll geometry and transformed hitboxes. */

@@ -1211,6 +1211,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                     Location eye = player.getEyeLocation();
                     if (!eye.equals(session.lastEye)) updateHover(session, eye);
                 }
+                if (sessions.get(player.getUniqueId()) == session) session.sceneSession.backend.tickVisuals();
                 if (sessions.get(player.getUniqueId()) == session && !session.pending && session.dataContext != null
                         && !session.definition.data().provider().isEmpty() && tick >= session.interactionBlockedUntil) refreshDue(session);
             } catch (RuntimeException | LinkageError failure) {
@@ -1326,6 +1327,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                 DisplayFrame.Target fresh = rawTarget(session, session.sceneSession.cursor == null ? session.viewer.getEyeLocation() : null);
                 if (fresh == null || !fresh.equals(target)) return;
                 if (!fresh.allowed(session.viewer)) { emit(session, Type.DENIED, fresh.key()); return; }
+                session.sceneSession.backend.press(fresh.key());
                 emit(session, Type.CLICK, fresh.key());
                 signalRefresh(session, MenuRefreshPolicy.Mode.ON_CLICK, fresh);
                 executeAction(session, fresh, fresh.action());

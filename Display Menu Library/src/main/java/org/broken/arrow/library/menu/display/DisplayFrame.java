@@ -171,8 +171,8 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
      */
     private static void addScrollbarBlock(String key, Rect bounds, String material, int layer, Map<String, Primitive> primitives) {
         Node node = new Node("Scrollbar", Kind.PANEL, bounds, layer, List.of(), "", material, "", "", .003,
-                null, null, new Action(ActionType.NONE, "", ""), List.of(), List.of(), MenuEventBindings.empty(), PlaneTransform.identity());
-        primitives.put(key, new Primitive(key, PrimitiveKind.BLOCK, node, bounds, material, "", null, null, PlaneTransform.identity()));
+                null, null, new Action(ActionType.NONE, "", ""), List.of(), List.of(), MenuEventBindings.empty(), PlaneTransform.identity(), DisplayAppearance.defaults());
+        primitives.put(key, new Primitive(key, PrimitiveKind.BLOCK, node, bounds, material, "", null, null, PlaneTransform.identity(), null, null, null, "", null, null));
     }
 
     /**
@@ -198,7 +198,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
         var window = windows.get(actionArea);
         String view = window == null ? "" : window.view();
         Map<String, ?> values = Map.of();
-        if (node.kind() == Kind.BUTTON || !node.visibility().isEmpty() || !node.requirements().isEmpty()) {
+        if (node.kind() == Kind.BUTTON || !node.visibility().isEmpty() || !node.requirements().isEmpty() || !node.appearance().selectedWhen().isEmpty() || !node.appearance().loadingWhen().isEmpty()) {
             Map<String, Object> context = new LinkedHashMap<>();
             if (entry != null) context.putAll(entry.values());
             context.put("view", view);
@@ -219,19 +219,29 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
             targets.add(new Target(key, rect, node.layer(), interactive ? bind(action, entry, area) : new Action(ActionType.NONE, "", ""), permissions, node.interactionPermission(),
                     entry == null ? "" : entry.permission(), entry == null ? "" : entry.bypassPermission(), node.visibility(), node.requirements(), values, interactive, node.events(), transform));
         }
+        var visual = node.appearance().resolve(!interactive && node.kind() == Kind.BUTTON, values);
+        var hover = interactive ? node.appearance().states().get(DisplayAppearance.State.HOVER) : null;
+        var pressed = interactive ? node.appearance().states().get(DisplayAppearance.State.PRESSED) : null;
         if (!node.blockData().isBlank()) {
             String block = !interactive && node.kind() == Kind.BUTTON && !node.disabledBlockData().isBlank() ? node.disabledBlockData() : node.blockData();
+            if (visual != null && !visual.block().isEmpty()) block = visual.block();
+            String hoverBlock = hover != null && !hover.block().isEmpty() ? hover.block() : interactive ? node.hoverBlockData() : "";
             primitives.put(key + "/block", new Primitive(key, PrimitiveKind.BLOCK, node, rect, block,
-                    interactive ? node.hoverBlockData() : "", null, null, transform));
+                    hoverBlock, null, null, transform, null, null, null, pressed == null ? "" : pressed.block(), null, null));
         }
         if (node.text() != null) {
-            Component text = MiniMessage.miniMessage().deserialize(node.text().text(), tags);
-            primitives.put(key + "/text", new Primitive(key, PrimitiveKind.TEXT, node, rect, "", "", text, null, transform));
+            TextStyle textStyle = visual != null && visual.text() != null ? visual.text() : node.text();
+            TextStyle hoverStyle = hover == null ? null : hover.text();
+            Component text = MiniMessage.miniMessage().deserialize(textStyle.text(), tags);
+            Component hoverText = hoverStyle == null ? null : MiniMessage.miniMessage().deserialize(hoverStyle.text(), tags);
+            TextStyle pressedStyle = pressed == null ? null : pressed.text();
+            Component pressedText = pressedStyle == null ? null : MiniMessage.miniMessage().deserialize(pressedStyle.text(), tags);
+            primitives.put(key + "/text", new Primitive(key, PrimitiveKind.TEXT, node, rect, "", "", text, null, transform, textStyle, hoverStyle, hoverText, "", pressedStyle, pressedText));
         }
         if (node.item() != null) {
             ItemStack item = node.item().fromEntry() && entry != null ? entry.item() : null;
             if (item == null || item.isEmpty()) item = new ItemStack(node.item().material());
-            primitives.put(key + "/item", new Primitive(key, PrimitiveKind.ITEM, node, rect, "", "", null, item, transform));
+            primitives.put(key + "/item", new Primitive(key, PrimitiveKind.ITEM, node, rect, "", "", null, item, transform, null, null, null, "", null, null));
         }
     }
 
@@ -307,7 +317,7 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
 
     /** One independently diffable display entity. */
     public record Primitive(String component, PrimitiveKind kind, Node node, Rect bounds, String block,
-                            String hoverBlock, Component text, ItemStack item, PlaneTransform transform) {
+                            String hoverBlock, Component text, ItemStack item, PlaneTransform transform, TextStyle textStyle, TextStyle hoverTextStyle, Component hoverText, String pressedBlock, TextStyle pressedTextStyle, Component pressedText) {
         /**
          * Takes a defensive copy of mutable item state.
          * @param component component key
@@ -319,6 +329,12 @@ public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, M
          * @param text resolved text
          * @param item optional item model
          * @param transform resolved absolute plane transform
+         * @param textStyle resolved normal or disabled/selected/loading text style
+         * @param hoverTextStyle optional hovered text style
+         * @param hoverText optional safely resolved hovered text
+         * @param pressedBlock optional accepted-click block override
+         * @param pressedTextStyle optional accepted-click text style
+         * @param pressedText optional safely resolved accepted-click text
          */
         public Primitive { item = item == null ? null : item.clone(); }
 
