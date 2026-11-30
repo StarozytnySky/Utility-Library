@@ -1,0 +1,153 @@
+package org.broken.arrow.library.menu.core;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.broken.arrow.library.menu.core.CanvasGeometry.*;
+
+/** Dependency-free verification of the foundational menu contracts. */
+public final class CoreSmoke {
+    private static int checks;
+
+    /** Prevents utility instantiation. */
+    private CoreSmoke() { }
+
+    /**
+     * Runs the deterministic core checks without a server or third-party libraries.
+     * @param args unused command-line arguments
+     */
+    public static void main(String[] args) {
+        checks = 0;
+        pages();
+        geometry();
+        cursor();
+        sessions();
+        actions();
+        System.out.println("Core checks passed: " + checks);
+    }
+
+    /** Verifies pagination bounds, empty data sets and integer overflow protection. */
+    private static void pages() {
+        check(PageWindow.of(0, 6, 8).equals(new PageWindow(0, 1, 0, 0)));
+        check(PageWindow.of(13, 6, 99).equals(new PageWindow(2, 3, 12, 13)));
+        check(PageWindow.of(13, 6, -1).equals(new PageWindow(0, 3, 0, 6)));
+        check(PageWindow.of(Integer.MAX_VALUE, Integer.MAX_VALUE - 1, 1).to() == Integer.MAX_VALUE);
+        check(PageWindow.of(13, 6, 1).hasPrevious() && PageWindow.of(13, 6, 1).hasNext());
+        rejects(() -> PageWindow.of(10, 0, 0));
+    }
+
+    /** Verifies front-facing projection, reach and randomized coordinate round-trips. */
+    private static void geometry() {
+        Vec eye = new Vec(20, 64, -30);
+        Vec forward = new Vec(0, 0, 1);
+        CanvasGeometry plane = CanvasGeometry.facing(eye, forward, 3.5, 3.6, 2.52, 1000, 700);
+        Hit center = plane.intersect(eye, forward, 4);
+        check(center != null && near(center.x(), 500) && near(center.y(), 350));
+        check(plane.intersect(eye, forward, 3) == null);
+        check(plane.intersect(eye, forward.scale(-1), 4) == null);
+        check(plane.intersect(eye, new Vec(1, 0, 0), 4) == null);
+        check(plane.intersect(eye, plane.point(-2, 100, 0).subtract(eye), 5) == null);
+        check(new Rect(0, 0, 10, 10).contains(0, 0));
+        check(!new Rect(0, 0, 10, 10).contains(10, 5));
+        rejects(() -> new Vec(0, 0, 0).unit());
+        Random random = new Random(20261130);
+        for (int i = 0; i < 1000; i++) {
+            Vec direction = i == 0 ? new Vec(0, 1, 0) : i == 1 ? new Vec(0, -1, 0)
+                    : new Vec(random.nextDouble() - .5, random.nextDouble() - .5, random.nextDouble() - .5);
+            CanvasGeometry canvas = CanvasGeometry.facing(eye, direction, 3.5, 3.6, 2.52, 1000, 700);
+            double x = 1 + random.nextDouble() * 998, y = 1 + random.nextDouble() * 698;
+            Hit hit = canvas.intersect(eye, canvas.point(x, y, 0).subtract(eye), 6);
+            check(hit != null && near(hit.x(), x) && near(hit.y(), y));
+        }
+    }
+
+    /** Verifies keyboard cursor bounds, diagonal normalization, idle behavior and invalid input. */
+    private static void cursor() {
+        VirtualCursor cursor = new VirtualCursor(1000, 700, .05);
+        check(near(cursor.x(), 500) && near(cursor.y(), 350));
+        check(!cursor.move(0, 0));
+        check(cursor.move(1, 0) && near(cursor.x(), 535) && near(cursor.y(), 350));
+        check(cursor.move(-1, 0) && near(cursor.x(), 500));
+        check(cursor.move(1, 1) && near(Math.hypot(cursor.x() - 500, cursor.y() - 350), 35));
+        for (int i = 0; i < 100; i++) cursor.move(1, 1);
+        check(cursor.x() < 1000 && cursor.y() < 700 && near(cursor.x(), 1000) && near(cursor.y(), 700));
+        check(!cursor.move(1, 1));
+        for (int i = 0; i < 100; i++) cursor.move(-1, -1);
+        check(cursor.x() == 0 && cursor.y() == 0);
+        check(!cursor.move(-1, -1));
+        rejects(() -> cursor.move(2, 0));
+        rejects(() -> new VirtualCursor(0, 700, .05));
+        rejects(() -> new VirtualCursor(1000, 700, Double.NaN));
+    }
+
+    /** Verifies replacement, identity-based closure and coordinated ownership. */
+    private static void sessions() {
+        UUID viewer = UUID.randomUUID();
+        List<Object> disposed = new ArrayList<>();
+        SessionRegistry<Object> registry = new SessionRegistry<>(disposed::add);
+        Object first = new Object(), second = new Object();
+        registry.replace(viewer, first);
+        registry.replace(viewer, second);
+        check(disposed.equals(List.of(first)) && registry.get(viewer) == second);
+        check(!registry.close(viewer, first));
+        check(registry.close(viewer, second));
+        check(registry.size() == 0 && disposed.equals(List.of(first, second)));
+        AtomicInteger closures = new AtomicInteger();
+        SessionCoordinator coordinator = new SessionCoordinator();
+        var a = coordinator.claim(viewer, closures::incrementAndGet);
+        var b = coordinator.claim(viewer, closures::incrementAndGet);
+        coordinator.release(a);
+        var c = coordinator.claim(viewer, closures::incrementAndGet);
+        check(closures.get() == 2);
+        coordinator.release(b);
+        coordinator.release(c);
+        coordinator.claim(viewer, closures::incrementAndGet);
+        check(closures.get() == 2);
+        AtomicInteger attempts = new AtomicInteger();
+        SessionRegistry<Object> failing = new SessionRegistry<>(ignored -> { attempts.incrementAndGet(); throw new IllegalStateException("test"); });
+        failing.replace(viewer, first);
+        failing.replace(UUID.randomUUID(), second);
+        try { failing.closeAll(); throw new AssertionError("Expected cleanup failure"); }
+        catch (IllegalStateException expected) { check(failing.size() == 0 && attempts.get() == 2 && expected.getSuppressed().length == 1); }
+    }
+
+    /** Verifies that only explicitly registered actions may execute. */
+    private static void actions() {
+        ActionRegistry<Integer> registry = new ActionRegistry<>();
+        AtomicInteger sum = new AtomicInteger();
+        registry.register("test:add", sum::addAndGet);
+        check(registry.contains("test:add") && registry.execute("test:add", 5) && sum.get() == 5);
+        check(!registry.execute("test:missing", 7) && sum.get() == 5);
+        rejects(() -> registry.register("test:add", sum::addAndGet));
+        rejects(() -> registry.register("arbitrary code", sum::addAndGet));
+    }
+
+    /**
+     * Compares two projected coordinates with a small rounding tolerance.
+     * @param a first coordinate
+     * @param b second coordinate
+     * @return whether the coordinates match
+     */
+    private static boolean near(double a, double b) { return Math.abs(a - b) < 1e-7; }
+
+    /**
+     * Asserts a condition independently of the JVM assertion flag.
+     * @param condition required condition
+     */
+    private static void check(boolean condition) {
+        checks++;
+        if (!condition) throw new AssertionError("Core check failed: " + checks);
+    }
+
+    /**
+     * Verifies that an invalid input is rejected.
+     * @param action invalid operation
+     */
+    private static void rejects(Runnable action) {
+        try { action.run(); throw new AssertionError("Expected validation failure"); }
+        catch (IllegalArgumentException expected) { checks++; }
+    }
+}

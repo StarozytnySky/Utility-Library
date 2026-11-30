@@ -59,3 +59,9 @@ project(":item-creator").projectDir = file("Item Creator")
 project(":serialize-utility").projectDir = file("Serialize Utility")
 project(":nbt").projectDir = file("NBT")
 
+
+// Modern Display UI is opt-in; the existing inventory artifact has no dependency on it.
+include(":menu-core", ":display-menu-library", ":display-menu-packetevents")
+project(":menu-core").projectDir = file("Menu Core")
+project(":display-menu-library").projectDir = file("Display Menu Library")
+project(":display-menu-packetevents").projectDir = file("Display Menu PacketEvents")

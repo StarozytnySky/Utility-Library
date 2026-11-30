@@ -1,0 +1,59 @@
+package org.broken.arrow.library.menu.display;
+
+import org.broken.arrow.library.menu.core.CanvasGeometry;
+import org.bukkit.entity.Player;
+
+/** Transport SPI; the menu engine itself does not depend on PacketEvents. */
+public interface DisplayRenderBackend {
+    /**
+     * @param viewer intended viewer
+     * @return whether this transport supports the viewer
+     */
+    boolean available(Player viewer);
+
+    /**
+     * Creates a private scene owned by one session.
+     * @param viewer target viewer
+     * @param geometry anchored canvas
+     * @param definition full rendering and camera settings
+     * @return owned scene; initially empty
+     */
+    Scene open(Player viewer, CanvasGeometry geometry, DisplayMenuDefinition definition);
+
+    /**
+     * A bounded input snapshot consumed on the server thread.
+     * @param horizontal horizontal movement direction (-1, 0, 1)
+     * @param vertical vertical movement direction (-1, 0, 1)
+     * @param select pending selection edge
+     * @param close pending closure edge
+     */
+    record SceneInput(int horizontal, int vertical, boolean select, boolean close) {
+        public static final SceneInput NONE = new SceneInput(0, 0, false, false);
+    }
+
+    /** A session-owned render surface, accessed only on the server thread. */
+    interface Scene extends AutoCloseable {
+        /** @param frame next immutable visible frame; implementations should diff it */
+        void render(DisplayFrame frame);
+
+        /** @param component new hovered component key, or null */
+        void hover(String component);
+
+        /** Activates a detached camera only after all initial scene primitives have been sent. */
+        default void activate() { }
+
+        /** @return latest bounded input snapshot, or no input for an attached player view */
+        default SceneInput pollInput() { return SceneInput.NONE; }
+
+        /**
+         * Updates the virtual cursor without rebuilding the frame.
+         * @param x logical horizontal position
+         * @param y logical vertical position
+         */
+        default void cursor(double x, double y) { }
+
+        /** Releases all resources, including partially created primitives. */
+        @Override
+        void close();
+    }
+}
