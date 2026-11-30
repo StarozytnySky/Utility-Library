@@ -17,17 +17,20 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.broken.arrow.library.menu.core.MenuData;
 
 /** A compiled visible page containing independent render and hit-test trees. */
-public record DisplayFrame(PageWindow page, Map<String, Primitive> primitives, List<Target> targets) {
+public record DisplayFrame(PageWindow page, Map<String, PageWindow> areaPages, Map<String, Primitive> primitives, List<Target> targets) {
     /**
      * Freezes a visible frame in deterministic render order.
-     * @param page current page window
+     * @param page primary page window
+     * @param areaPages independent area windows
      * @param primitives render primitives keyed by stable IDs
      * @param targets hit targets ordered front to back
      */
     public DisplayFrame {
         Objects.requireNonNull(page);
+        areaPages = Map.copyOf(areaPages);
         primitives = Collections.unmodifiableMap(new LinkedHashMap<>(primitives));
         targets = List.copyOf(targets);
     }
@@ -38,39 +41,76 @@ public record DisplayFrame(PageWindow page, Map<String, Primitive> primitives, L
      * @param definition validated template
      * @param entries immutable data snapshot
      * @param requestedPage requested page number
+     * @param view active named data view
+     * @param areas independent authorized data-area snapshots
      * @return render frame
      */
-    public static DisplayFrame compile(Player player, DisplayMenuDefinition definition, List<DisplayEntry> entries, int requestedPage) {
+    public static DisplayFrame compile(Player player, DisplayMenuDefinition definition, List<DisplayEntry> entries, int requestedPage, String view, Map<String, DisplayAreaState> areas) {
         Grid grid = definition.grid();
         PageWindow page = grid == null ? PageWindow.of(0, 1, requestedPage) : grid.window(entries.size(), requestedPage);
         Map<String, Primitive> primitives = new LinkedHashMap<>();
         List<Target> targets = new ArrayList<>();
-        TagResolver common = TagResolver.resolver(Placeholder.unparsed("page", Integer.toString(page.page() + 1)),
-                Placeholder.unparsed("pages", Integer.toString(page.pageCount())), Placeholder.unparsed("total", Integer.toString(entries.size())));
-        for (Node node : definition.components())
-            add(player, node, "static/" + node.id(), node.bounds(), null, common, page, primitives, targets);
-        if (grid != null) {
-            for (int index = page.from(); index < page.to(); index++) {
-                DisplayEntry entry = entries.get(index);
-                if (!entry.allowed(player)) continue;
-                int slot = index - page.from();
-                double x = grid.bounds().x() + grid.column(slot) * (grid.cellWidth() + grid.gap());
-                double y = grid.bounds().y() + grid.row(slot) * (grid.cellHeight() + grid.gap());
-                var tags = TagResolver.builder().resolver(common).resolver(Placeholder.unparsed("entry_id", entry.id()));
-                entry.values().forEach((key, value) -> tags.resolver(Placeholder.unparsed("entry_" + key, value)));
-                TagResolver resolved = tags.build();
-                for (Node node : grid.template()) {
-                    Rect r = node.bounds();
-                    add(player, node, "entry/" + index + "/" + node.id(), new Rect(x + r.x(), y + r.y(), r.width(), r.height()),
-                            entry, resolved, page, primitives, targets);
-                }
-            }
+        Map<String, DisplayAreaState.Window> windows = new LinkedHashMap<>();
+        windows.put("main", new DisplayAreaState.Window(entries, page, view));
+        Map<String, PageWindow> areaPages = new LinkedHashMap<>();
+        TagResolver.Builder tags = TagResolver.builder().resolver(Placeholder.unparsed("page", Integer.toString(page.page() + 1)))
+                .resolver(Placeholder.unparsed("pages", Integer.toString(page.pageCount())))
+                .resolver(Placeholder.unparsed("total", Integer.toString(entries.size())))
+                .resolver(Placeholder.unparsed("view", view));
+        for (var configured : definition.areas().entrySet()) {
+            String id = configured.getKey();
+            DisplayAreaState state = areas.get(id);
+            if (state == null || !allowed(player, configured.getValue().permission())) continue;
+            var window = state.window(player, configured.getValue());
+            windows.put(id, window);
+            areaPages.put(id, window.page());
+            tags.resolver(Placeholder.unparsed("area_" + id + "_page", Integer.toString(window.page().page() + 1)))
+                    .resolver(Placeholder.unparsed("area_" + id + "_pages", Integer.toString(window.page().pageCount())))
+                    .resolver(Placeholder.unparsed("area_" + id + "_total", Integer.toString(window.rows().size())))
+                    .resolver(Placeholder.unparsed("area_" + id + "_view", window.view()));
         }
+        TagResolver common = tags.build();
+        for (Node node : definition.components())
+            add(player, node, "static/" + node.id(), node.bounds(), null, common, "main", windows, primitives, targets);
+        if (grid != null) addGrid(player, grid, "main", windows, common, primitives, targets);
+        for (var configured : definition.areas().entrySet()) if (windows.containsKey(configured.getKey()))
+            addGrid(player, configured.getValue().grid(), configured.getKey(), windows, common, primitives, targets);
         // Reverse declaration order breaks equal-depth ties deterministically.
         Collections.reverse(targets);
         targets.sort(Comparator.comparingInt(Target::layer).reversed());
         if (primitives.size() > definition.maxEntities()) throw new IllegalStateException("Visible entity budget exceeded");
-        return new DisplayFrame(page, primitives, targets);
+        return new DisplayFrame(page, areaPages, primitives, targets);
+    }
+
+    /**
+     * Compiles only visible cells of one independent grid, with area-scoped render keys.
+     * @param player viewer
+     * @param grid grid geometry
+     * @param area data viewport identifier
+     * @param windows all resolved viewports
+     * @param common safe global bindings
+     * @param primitives render output
+     * @param targets hit-test output
+     */
+    private static void addGrid(Player player, Grid grid, String area, Map<String, DisplayAreaState.Window> windows, TagResolver common,
+                                Map<String, Primitive> primitives, List<Target> targets) {
+        var window = windows.get(area);
+        PageWindow page = window.page();
+        for (int index = page.from(); index < page.to(); index++) {
+            DisplayEntry entry = window.rows().get(index);
+            if (!entry.allowed(player)) continue;
+            int slot = index - page.from();
+            double x = grid.bounds().x() + grid.column(slot) * (grid.cellWidth() + grid.gap());
+            double y = grid.bounds().y() + grid.row(slot) * (grid.cellHeight() + grid.gap());
+            var tags = TagResolver.builder().resolver(common).resolver(Placeholder.unparsed("entry_id", entry.id()));
+            entry.values().forEach((key, value) -> tags.resolver(Placeholder.unparsed("entry_" + key, String.valueOf(value))));
+            TagResolver resolved = tags.build();
+            for (Node node : grid.template()) {
+                Rect r = node.bounds();
+                add(player, node, "entry/" + area + "/" + entry.id().length() + ":" + entry.id() + "/" + node.id(),
+                        new Rect(x + r.x(), y + r.y(), r.width(), r.height()), entry, resolved, area, windows, primitives, targets);
+            }
+        }
     }
 
     /**
@@ -81,28 +121,29 @@ public record DisplayFrame(PageWindow page, Map<String, Primitive> primitives, L
      * @param rect absolute logical bounds
      * @param entry optional data entry
      * @param tags safe text bindings
-     * @param page current page window
+     * @param area component viewport identifier
+     * @param windows all resolved viewports
      * @param primitives render output
      * @param targets hit-test output
      */
-    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, PageWindow page,
+    private static void add(Player player, Node node, String key, Rect rect, DisplayEntry entry, TagResolver tags, String area, Map<String, DisplayAreaState.Window> windows,
                             Map<String, Primitive> primitives, List<Target> targets) {
-        if (!allowedAll(player, node.permissions())) return;
         Action action = node.action();
-        boolean interactive = node.kind() == Kind.BUTTON && allowed(player, node.interactionPermission()) && switch (action.type()) {
+        String actionArea = action.area().isEmpty() ? area : action.area();
+        var window = windows.get(actionArea);
+        String view = window == null ? "" : window.view();
+        Map<String, ?> values = entry == null ? Map.of("view", view) : entry.values();
+        if (!allowedAll(player, node.permissions()) || !matches(node.visibility(), values)) return;
+        boolean interactive = node.kind() == Kind.BUTTON && allowed(player, node.interactionPermission()) && matches(node.requirements(), values) && switch (action.type()) {
             case NONE -> false;
-            case PREV_PAGE -> page.hasPrevious();
-            case NEXT_PAGE -> page.hasNext();
+            case PREV_PAGE -> window != null && window.page().hasPrevious();
+            case NEXT_PAGE -> window != null && window.page().hasNext();
+            case SET_VIEW -> window != null;
             default -> true;
         };
         if (interactive) {
-            String value = action.value();
-            if (value.equals("{entry.id}")) {
-                if (entry == null) throw new IllegalArgumentException("Entry binding outside a grid: " + node.id());
-                value = entry.id();
-            }
-            targets.add(new Target(key, rect, node.layer(), new Action(action.type(), action.key(), value), node.permissions(), node.interactionPermission(),
-                    entry == null ? "" : entry.permission(), entry == null ? "" : entry.bypassPermission()));
+            targets.add(new Target(key, rect, node.layer(), bind(action, entry, area), node.permissions(), node.interactionPermission(),
+                    entry == null ? "" : entry.permission(), entry == null ? "" : entry.bypassPermission(), node.visibility(), node.requirements(), values));
         }
         if (!node.blockData().isBlank()) {
             String block = !interactive && node.kind() == Kind.BUTTON && !node.disabledBlockData().isBlank() ? node.disabledBlockData() : node.blockData();
@@ -118,6 +159,42 @@ public record DisplayFrame(PageWindow page, Map<String, Primitive> primitives, L
             if (item == null || item.isEmpty()) item = new ItemStack(node.item().material());
             primitives.put(key + "/item", new Primitive(key, PrimitiveKind.ITEM, node, rect, "", "", null, item));
         }
+    }
+
+    /**
+     * Resolves action arguments from the immutable entry, never from client input.
+     * @param action compiled action
+     * @param entry optional authorized row
+     * @param area inherited data area
+     * @return bound action
+     */
+    private static Action bind(Action action, DisplayEntry entry, String area) {
+        String value = action.value();
+        if (value.equals("{entry.id}")) {
+            if (entry == null) throw new IllegalArgumentException("Entry binding outside a grid");
+            value = entry.id();
+        } else if (value.matches("\\{entry\\.[a-z0-9_-]{1,64}\\}")) {
+            if (entry == null) throw new IllegalArgumentException("Entry binding outside a grid");
+            String field = value.substring(7, value.length() - 1);
+            Object bound = entry.values().get(field);
+            if (bound == null) throw new IllegalArgumentException("Unknown entry binding: " + field);
+            value = String.valueOf(bound);
+        }
+        String scope = switch (action.type()) {
+            case PREV_PAGE, NEXT_PAGE, SET_VIEW -> action.area().isEmpty() ? area : action.area();
+            default -> action.area();
+        };
+        return new Action(action.type(), action.key(), value, action.steps().stream().map(step -> bind(step, entry, area)).toList(), scope);
+    }
+
+    /**
+     * Checks all typed conditions against the supplied snapshot.
+     * @param conditions immutable conditions
+     * @param values trusted snapshot
+     * @return whether all conditions match
+     */
+    private static boolean matches(List<MenuData.Condition> conditions, Map<String, ?> values) {
+        return conditions.stream().allMatch(condition -> condition.test(values));
     }
 
     /**
@@ -176,7 +253,7 @@ public record DisplayFrame(PageWindow page, Map<String, Primitive> primitives, L
 
     /** A server-owned actionable hit rectangle. */
     public record Target(String key, Rect bounds, int layer, Action action, List<String> permissions, String interactionPermission, String entryPermission,
-                         String entryBypassPermission) {
+                         String entryBypassPermission, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements, Map<String, ?> values) {
         /**
          * Freezes permissions used by the hit target.
          * @param key stable component key
@@ -187,8 +264,16 @@ public record DisplayFrame(PageWindow page, Map<String, Primitive> primitives, L
          * @param interactionPermission additional action permission
          * @param entryPermission entry permission
          * @param entryBypassPermission entry permission alternative
+         * @param visibility visibility predicates
+         * @param requirements interaction predicates
+         * @param values immutable entry snapshot
          */
-        public Target { permissions = List.copyOf(permissions); }
+        public Target {
+            permissions = List.copyOf(permissions);
+            visibility = List.copyOf(visibility);
+            requirements = List.copyOf(requirements);
+            values = Map.copyOf(values);
+        }
 
         /**
          * Rechecks both component and entry permissions at interaction time.
@@ -196,7 +281,7 @@ public record DisplayFrame(PageWindow page, Map<String, Primitive> primitives, L
          * @return whether the target may execute
          */
         public boolean allowed(Player player) {
-            return allowedAll(player, permissions) && DisplayFrame.allowed(player, interactionPermission) && (DisplayFrame.allowed(player, entryPermission)
+            return matches(visibility, values) && matches(requirements, values) && allowedAll(player, permissions) && DisplayFrame.allowed(player, interactionPermission) && (DisplayFrame.allowed(player, entryPermission)
                     || !entryBypassPermission.isEmpty() && player.hasPermission(entryBypassPermission));
         }
     }

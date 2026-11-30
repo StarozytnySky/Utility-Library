@@ -282,6 +282,63 @@ final class DisplayMenuYamlTest {
     }
 
     /**
+     * Compiles reusable templates, typed named data views and inherited conditions.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesTemplatesAndTypedViews() throws InvalidConfigurationException {
+        String source = """
+                Enabled: true
+                Max_Entities: 1
+                Canvas: {Width: 1000, Height: 700}
+                Input: {Select: LEFT_CLICK}
+                Data:
+                  Provider: 'test:rows'
+                  Default_View: rare
+                  Views:
+                    rare:
+                      Filters:
+                        rarity: {Field: rarity, Operator: GE, Value: 3}
+                      Sort_Field: rarity
+                      Order: DESC
+                Templates:
+                  Label:
+                    Type: LABEL
+                    Width: 100
+                    Height: 50
+                    Text: {Lines: ['Original'], Scale: 2}
+                Components:
+                  Area:
+                    Type: AREA
+                    Width: 1000
+                    Height: 100
+                    Visibility:
+                      mode: {Field: view, Operator: EQ, Value: rare}
+                    Components:
+                      Child:
+                        Use_Template: Label
+                        Text: {Lines: ['Override']}
+                """;
+        var definition = compile(source);
+        assertEquals("test:rows", definition.data().provider());
+        assertEquals("rare", definition.data().defaultView());
+        assertTrue(definition.data().views().get("rare").filters().getFirst().test(java.util.Map.of("rarity", 4)));
+        var child = definition.components().getFirst();
+        assertEquals("Override", child.text().text());
+        assertEquals(2f, child.text().scale());
+        assertEquals(1, child.visibility().size());
+    }
+
+    /** Rejects cyclic template expansion, undeclared defaults and untyped condition literals. */
+    @Test
+    void rejectsInvalidTemplatesAndViews() {
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Data:\n  Default_View: missing\n"));
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID.replace("Type: LABEL", "Use_Template: Loop\n    Type: LABEL")
+                + "Templates:\n  Loop:\n    Use_Template: Loop\n"));
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID + "Data:\n  Views:\n    invalid:\n      Filters:\n        bad: {Field: rarity, Operator: GE, Value: [1, 2]}\n"));
+    }
+
+    /**
      * Compiles the provided fixture.
      * @param source YAML document
      * @return compiled definition

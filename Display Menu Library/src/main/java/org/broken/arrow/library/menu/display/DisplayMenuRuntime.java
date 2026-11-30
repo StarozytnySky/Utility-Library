@@ -1,6 +1,9 @@
 package org.broken.arrow.library.menu.display;
 
 import org.broken.arrow.library.menu.core.ActionRegistry;
+import org.broken.arrow.library.menu.core.DataProviderRegistry;
+import org.broken.arrow.library.menu.core.MenuData;
+import org.broken.arrow.library.menu.core.MenuHistory;
 import org.broken.arrow.library.menu.core.CanvasGeometry;
 import org.broken.arrow.library.menu.core.CanvasGeometry.Vec;
 import org.broken.arrow.library.menu.core.SessionRegistry;
@@ -32,6 +35,9 @@ import org.bukkit.scheduler.BukkitTask;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.function.Function;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -44,6 +50,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
     private final DisplayRenderBackend backend;
     private final BukkitSceneCoordinator coordinator;
     private final ActionRegistry<ActionContext> actions = new ActionRegistry<>();
+    private final DataProviderRegistry<DataContext, List<DisplayEntry>> providers = new DataProviderRegistry<>();
     private final SessionRegistry<MenuSession> sessions = new SessionRegistry<>(this::dispose);
     private BukkitTask tickTask;
     private long tick;
@@ -101,16 +108,162 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         }
         if (!definition.backActionKey().isEmpty() && !actions.contains(definition.backActionKey()))
             throw new IllegalArgumentException("Unknown back action: " + definition.backActionKey());
-        validateActions(definition.components());
-        if (definition.grid() != null) validateActions(definition.grid().template());
+        if (!definition.data().provider().isEmpty() && !providers.contains(definition.data().provider()))
+            throw new IllegalArgumentException("Unknown data provider: " + definition.data().provider());
+        validateActions(definition.components(), definition, "main");
+        if (definition.grid() != null) validateActions(definition.grid().template(), definition, "main");
+        for (var entry : definition.areas().entrySet()) {
+            if (!providers.contains(entry.getValue().data().provider())) throw new IllegalArgumentException("Unknown area provider: " + entry.getKey());
+            validateActions(entry.getValue().grid().template(), definition, entry.getKey());
+        }
     }
 
-    /** @param nodes compiled component nodes */
-    private void validateActions(List<Node> nodes) {
-        for (Node node : nodes) {
-            if (node.action().type() == ActionType.CUSTOM && !actions.contains(node.action().key()))
-                throw new IllegalArgumentException("Unknown action: " + node.action().key());
+    /**
+     * Checks every action, including sequence children, before publishing a view.
+     * @param nodes compiled component nodes
+     * @param definition menu definition
+     * @param area inherited data area
+     */
+    private void validateActions(List<Node> nodes, DisplayMenuDefinition definition, String area) {
+        for (Node node : nodes) validateAction(node.action(), definition, area);
+    }
+
+    /**
+     * Validates an action against owner-registered callbacks and configured views.
+     * @param action action descriptor
+     * @param definition menu definition
+     * @param area inherited viewport
+     */
+    private void validateAction(Action action, DisplayMenuDefinition definition, String area) {
+        String scope = action.area().isEmpty() ? area : action.area();
+        Data data = scope.equals("main") ? definition.data() : definition.areas().containsKey(scope) ? definition.areas().get(scope).data() : null;
+        if (data == null) throw new IllegalArgumentException("Unknown data area: " + scope);
+        if (action.type() == ActionType.CUSTOM && !actions.contains(action.key()))
+            throw new IllegalArgumentException("Unknown action: " + action.key());
+        if (action.type() == ActionType.REFRESH && definition.data().provider().isEmpty()) throw new IllegalArgumentException("REFRESH requires a data provider");
+        if (action.type() == ActionType.SET_VIEW && !data.views().containsKey(action.value()))
+            throw new IllegalArgumentException("Unknown data view: " + action.value());
+        for (Action step : action.steps()) validateAction(step, definition, area);
+    }
+
+    /**
+     * Registers an owner-supplied, non-blocking data snapshot provider.
+     * @param key namespaced provider key
+     * @param provider main-thread data callback
+     */
+    public void registerProvider(String key, Function<DataContext, List<DisplayEntry>> provider) {
+        requireMainThread();
+        if (closed) throw new IllegalStateException("Display runtime is closed");
+        providers.register(key, provider);
+    }
+
+    /**
+     * Opens a menu using its declared provider and trusted contextual arguments.
+     * @param viewer viewer
+     * @param definition compiled definition
+     * @param arguments server-owned scalar arguments
+     * @param access additional server-side access guard
+     * @return server-side outcome
+     */
+    public DisplayOpenResult openProvided(Player viewer, DisplayMenuDefinition definition, Map<String, ?> arguments, Predicate<Player> access) {
+        requireMainThread();
+        if (closed) return DisplayOpenResult.RUNTIME_CLOSED;
+        if (!definition.enabled()) return DisplayOpenResult.DISABLED;
+        if (!supportedServer()) return DisplayOpenResult.UNSUPPORTED_SERVER;
+        if (!viewer.isOnline() || viewer.isDead()) return DisplayOpenResult.INVALID_PLAYER_STATE;
+        if (!DisplayFrame.allowed(viewer, definition.permission()) || !access.test(viewer)) return DisplayOpenResult.PERMISSION_DENIED;
+        var platform = DisplayClientDetector.detect(viewer.getUniqueId());
+        if (platform == DisplayClientDetector.Platform.BEDROCK) return DisplayOpenResult.BEDROCK_CLIENT;
+        if (platform == DisplayClientDetector.Platform.UNKNOWN || (platform == DisplayClientDetector.Platform.NO_LOCAL_BRIDGE && definition.requireClientDetector())) return DisplayOpenResult.CLIENT_PLATFORM_UNKNOWN;
+        try {
+            validate(definition);
+            DataContext context = new DataContext(viewer, arguments);
+            List<DisplayEntry> rows = providers.resolve(definition.data().provider(), context);
+            Map<String, DisplayAreaState> areas = resolveAreas(viewer, definition, context, Map.of());
+            return openResolved(viewer, definition, rows, access, context, areas);
+        } catch (RuntimeException | LinkageError failure) {
+            owner.getLogger().log(Level.WARNING, "Failed to resolve Display data: " + definition.id(), failure);
+            return DisplayOpenResult.INVALID_DEFINITION;
         }
+    }
+
+    /**
+     * Resolves additional independent data sources only when their area permission is granted.
+     * @param viewer viewer
+     * @param definition current menu
+     * @param context trusted provider arguments
+     * @param positions previously selected area positions
+     * @return independently authorized area snapshots
+     */
+    private Map<String, DisplayAreaState> resolveAreas(Player viewer, DisplayMenuDefinition definition, DataContext context, Map<String, AreaPosition> positions) {
+        Map<String, DisplayAreaState> result = new LinkedHashMap<>();
+        for (var entry : definition.areas().entrySet()) {
+            Area area = entry.getValue();
+            if (!DisplayFrame.allowed(viewer, area.permission())) continue;
+            List<DisplayEntry> rows = authorized(viewer, providers.resolve(area.data().provider(), context));
+            AreaPosition old = positions.get(entry.getKey());
+            result.put(entry.getKey(), new DisplayAreaState(rows, old == null ? area.data().defaultView() : old.view(), old == null ? 0 : old.page()));
+        }
+        return result;
+    }
+
+    /**
+     * Captures only viewport positions, never old row snapshots.
+     * @param session active view
+     * @return bounded immutable positions
+     */
+    private static Map<String, AreaPosition> positions(MenuSession session) {
+        Map<String, AreaPosition> result = new LinkedHashMap<>();
+        session.areas.forEach((key, state) -> {
+            var page = session.frame.areaPages().get(key);
+            if (page != null) result.put(key, new AreaPosition(state.view(), page.page()));
+        });
+        return Map.copyOf(result);
+    }
+
+    /**
+     * Refreshes an active provider view explicitly, preserving its scene, named view and clamped page.
+     * @param viewer viewer
+     * @return whether the current view was refreshed
+     */
+    public boolean refresh(Player viewer) {
+        requireMainThread();
+        MenuSession session = sessions.get(viewer.getUniqueId());
+        if (session == null || session.dataContext == null || !valid(session)) return false;
+        try {
+            List<DisplayEntry> entries = authorized(viewer, providers.resolve(session.definition.data().provider(), session.dataContext));
+            if (sessions.get(viewer.getUniqueId()) != session || !valid(session)) return false;
+            Map<String, DisplayAreaState> areas = resolveAreas(viewer, session.definition, session.dataContext, positions(session));
+            if (sessions.get(viewer.getUniqueId()) != session || !valid(session)) return false;
+            DisplayFrame frame = DisplayFrame.compile(viewer, session.definition, session.definition.data().apply(entries, session.view), session.frame.page().page(), session.view, areas);
+            MenuSession replacement = new MenuSession(session, session.definition, entries, frame, session.access);
+            replacement.view = session.view;
+            replacement.dataContext = session.dataContext;
+            replacement.areas.putAll(areas);
+            session.sceneSession.backend.resetGestures();
+            session.sceneSession.backend.hover(null);
+            session.sceneSession.backend.render(frame);
+            if (!sessions.transfer(viewer.getUniqueId(), session, replacement)) throw new IllegalStateException("View changed during refresh");
+            updateHover(replacement, replacement.sceneSession.cursor == null ? viewer.getEyeLocation() : null);
+            return true;
+        } catch (RuntimeException | LinkageError failure) {
+            owner.getLogger().log(Level.WARNING, "Failed to refresh Display data", failure);
+            close(viewer);
+            return false;
+        }
+    }
+
+    /**
+     * Validates and freezes the authorized snapshot before any layout or item resolution.
+     * @param viewer viewer
+     * @param rows source rows
+     * @return immutable authorized entries
+     */
+    private static List<DisplayEntry> authorized(Player viewer, List<DisplayEntry> rows) {
+        if (rows.size() > 100000) throw new IllegalArgumentException("Data snapshot exceeds row limit");
+        Set<String> ids = new HashSet<>();
+        return rows.stream().filter(entry -> entry.allowed(viewer))
+                .peek(entry -> { if (!ids.add(entry.id())) throw new IllegalArgumentException("Duplicate entry: " + entry.id()); }).toList();
     }
 
     /**
@@ -137,7 +290,23 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         Objects.requireNonNull(viewer);
         Objects.requireNonNull(definition);
         Objects.requireNonNull(access);
-        DisplayOpenResult result = openInternal(viewer, definition, data, access);
+        if (!definition.areas().isEmpty()) return DisplayOpenResult.INVALID_DEFINITION;
+        return openResolved(viewer, definition, data, access, null, Map.of());
+    }
+
+    /**
+     * Opens a resolved primary snapshot and independent area snapshots through the ordered renderer fallback.
+     * @param viewer viewer
+     * @param definition compiled template
+     * @param data primary snapshot
+     * @param access live view access guard
+     * @param context optional provider context
+     * @param areas authorized independent snapshots
+     * @return server-side outcome
+     */
+    private DisplayOpenResult openResolved(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> data, Predicate<Player> access,
+                                           DataContext context, Map<String, DisplayAreaState> areas) {
+        DisplayOpenResult result = openInternal(viewer, definition, data, access, context, areas);
         logAttempt(definition, result);
         if (!result.retryable()) return result;
         for (DisplayFallback strategy : definition.fallback()) {
@@ -150,7 +319,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             };
             if (alternate == null) continue;
             DisplayMenuDefinition attempt = definition.withCamera(alternate);
-            result = openInternal(viewer, attempt, data, access);
+            result = openInternal(viewer, attempt, data, access, context, areas);
             logAttempt(attempt, result);
             if (!result.retryable()) break;
         }
@@ -173,9 +342,12 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
      * @param definition validated menu definition
      * @param data entry snapshot
      * @param access additional server-side access guard
+     * @param context trusted provider context, if applicable
+     * @param areas independent data snapshots
      * @return open outcome
      */
-    private DisplayOpenResult openInternal(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> data, Predicate<Player> access) {
+    private DisplayOpenResult openInternal(Player viewer, DisplayMenuDefinition definition, List<DisplayEntry> data, Predicate<Player> access,
+                                           DataContext context, Map<String, DisplayAreaState> areas) {
         if (closed) return DisplayOpenResult.RUNTIME_CLOSED;
         if (!definition.enabled()) return DisplayOpenResult.DISABLED;
         if (!supportedServer()) return DisplayOpenResult.UNSUPPORTED_SERVER;
@@ -211,10 +383,8 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         DisplayFrame frame;
         try {
             validate(definition);
-            Set<String> ids = new HashSet<>();
-            entries = data.stream().filter(entry -> entry.allowed(viewer))
-                    .peek(entry -> { if (!ids.add(entry.id())) throw new IllegalArgumentException("Duplicate entry: " + entry.id()); }).toList();
-            frame = DisplayFrame.compile(viewer, definition, entries, 0);
+            entries = authorized(viewer, data);
+            frame = DisplayFrame.compile(viewer, definition, definition.data().apply(entries, definition.data().defaultView()), 0, definition.data().defaultView(), areas);
         } catch (RuntimeException | LinkageError failure) {
             owner.getLogger().log(Level.WARNING, "Invalid Display Menu " + definition.id(), failure);
             return DisplayOpenResult.INVALID_DEFINITION;
@@ -228,11 +398,17 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             // Transfer the scene lease, cursor and original timeout to a new view identity.
             // Pending callbacks still reference the old identity and cannot execute on the new view.
             MenuSession replacement = new MenuSession(previous, definition, entries, frame, access);
+            replacement.dataContext = context;
+            replacement.areas.putAll(areas);
             try {
                 previous.sceneSession.backend.resetGestures();
                 previous.sceneSession.backend.hover(null);
                 previous.sceneSession.backend.render(frame);
                 if (!sessions.transfer(viewer.getUniqueId(), previous, replacement)) throw new IllegalStateException("Display scene changed during transfer");
+                // Provider-backed history retains only trusted arguments, not potentially large row snapshots.
+                if (!previous.definition.id().equals(definition.id()) && previous.dataContext != null)
+                    previous.sceneSession.history.push(new HistoryView(previous.definition, previous.access, previous.dataContext,
+                            previous.view, previous.frame.page().page(), positions(previous)));
                 updateHover(replacement, null);
                 return DisplayOpenResult.SUCCESS;
             } catch (RuntimeException | LinkageError failure) {
@@ -263,6 +439,8 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             SceneSession surface = new SceneSession(viewer, definition, geometry, eye, scene,
                     tick + camera.timeoutSeconds() * 20L, lease);
             session = new MenuSession(viewer, definition, entries, surface, frame, access);
+            session.dataContext = context;
+            session.areas.putAll(areas);
             sessions.replace(viewer.getUniqueId(), session);
             scene.render(frame);
             updateHover(session, eye);
@@ -319,7 +497,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                 if (session.sceneSession.cursor != null) {
                     var input = session.sceneSession.backend.pollInput();
                     if (input.close()) { close(player); continue; }
-                    if (input.back() && !session.definition.backActionKey().isEmpty() && !input.select()) {
+                    if (input.back() && !input.select()) {
                         back(session);
                         continue;
                     }
@@ -333,7 +511,8 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                     if (input.select()) click(session);
                     else if (input.pageDelta() != 0 && tick >= session.nextClick) {
                         session.nextClick = tick + session.definition.input().clickCooldown();
-                        page(session, session.frame.page().page() + input.pageDelta());
+                        String area = scrollArea(session);
+                        page(session, area, currentPage(session, area) + input.pageDelta());
                     }
                 } else {
                     Location eye = player.getEyeLocation();
@@ -358,6 +537,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         Player viewer = session.viewer;
         if (!viewer.isOnline() || viewer.isDead() || !viewer.getWorld().equals(session.sceneSession.openingEye.getWorld())
                 || !DisplayFrame.allowed(viewer, session.definition.permission()) || !session.access.test(viewer)) return false;
+        for (String id : session.areas.keySet()) if (!DisplayFrame.allowed(viewer, session.definition.areas().get(id).permission())) return false;
         double max = session.definition.input().maxMovement();
         // Body movement, not look direction or a client-only camera, invalidates the session.
         if (session.sceneSession.cursor != null && (viewer.isInsideVehicle() || viewer.isSleeping() || viewer.isGliding()
@@ -419,14 +599,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
                 // Recheck target identity and permissions after the input event finishes.
                 DisplayFrame.Target fresh = target(session, session.sceneSession.cursor == null ? session.viewer.getEyeLocation() : null);
                 if (fresh == null || !fresh.equals(target)) return;
-                switch (fresh.action().type()) {
-                    case CLOSE -> close(session.viewer);
-                    case PREV_PAGE -> page(session, session.frame.page().page() - 1);
-                    case NEXT_PAGE -> page(session, session.frame.page().page() + 1);
-                    case CUSTOM -> actions.execute(fresh.action().key(), new ActionContext(session.viewer, fresh.action().value(),
-                            () -> sessions.close(session.viewer.getUniqueId(), session)));
-                    case NONE -> { }
-                }
+                executeAction(session, fresh, fresh.action());
             } catch (RuntimeException | LinkageError failure) {
                 owner.getLogger().log(Level.WARNING, "Display Menu action failed", failure);
                 sessions.close(session.viewer.getUniqueId(), session);
@@ -437,19 +610,65 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
     }
 
     /**
+     * Executes ordered steps only while the original authorized view remains active.
+     * @param session original view
+     * @param target original authorized hit target
+     * @param action current bound action
+     */
+    private void executeAction(MenuSession session, DisplayFrame.Target target, Action action) {
+        if (sessions.get(session.viewer.getUniqueId()) != session || !valid(session) || !target.allowed(session.viewer) || !session.frame.targets().contains(target)) return;
+        switch (action.type()) {
+            case CLOSE -> close(session.viewer);
+            case PREV_PAGE -> page(session, action.area(), currentPage(session, action.area()) - 1);
+            case NEXT_PAGE -> page(session, action.area(), currentPage(session, action.area()) + 1);
+            case SET_VIEW -> changeView(session, action.area(), action.value());
+            case REFRESH -> refresh(session.viewer);
+            case BACK -> goBack(session.viewer);
+            case CUSTOM -> actions.execute(action.key(), new ActionContext(session.viewer, action.value(),
+                    () -> sessions.close(session.viewer.getUniqueId(), session)));
+            case SEQUENCE -> {
+                for (Action step : action.steps()) executeAction(session, target, step);
+            }
+            case NONE -> { }
+        }
+    }
+
+    /**
+     * Selects a named filter/order and resets the viewport.
+     * @param session current view
+     * @param area data viewport
+     * @param view configured view name
+     */
+    private void changeView(MenuSession session, String area, String view) {
+        if (!area.equals("main")) {
+            DisplayAreaState previous = session.areas.get(area);
+            if (previous == null || previous.view().equals(view)) return;
+            session.areas.put(area, new DisplayAreaState(previous.rows(), view, 0));
+            rebuild(session, session.frame.page().page());
+            return;
+        }
+        if (session.view.equals(view)) return;
+        List<DisplayEntry> visible = session.definition.data().apply(authorized(session.viewer, session.entries), view);
+        DisplayFrame frame = DisplayFrame.compile(session.viewer, session.definition, visible, 0, view, session.areas);
+        session.view = view;
+        render(session, frame);
+    }
+
+    /**
      * Schedules a view-specific navigation action using the same cooldown and stale-view guard as selection.
      * @param session current view
      */
     private void back(MenuSession session) {
         String key = session.definition.backActionKey();
-        if (key.isEmpty() || session.pending || tick < session.nextClick || !valid(session)) return;
+        if (session.pending || tick < session.nextClick || !valid(session)) return;
         session.pending = true;
         session.nextClick = tick + session.definition.input().clickCooldown();
         Runnable execute = () -> {
             session.pending = false;
             if (sessions.get(session.viewer.getUniqueId()) != session || !valid(session)) return;
             try {
-                actions.execute(key, new ActionContext(session.viewer, "", () -> sessions.close(session.viewer.getUniqueId(), session)));
+                if (!goBack(session.viewer) && !key.isEmpty() && sessions.get(session.viewer.getUniqueId()) == session)
+                    actions.execute(key, new ActionContext(session.viewer, "", () -> sessions.close(session.viewer.getUniqueId(), session)));
             } catch (RuntimeException | LinkageError failure) {
                 owner.getLogger().log(Level.WARNING, "Display Menu back action failed", failure);
                 sessions.close(session.viewer.getUniqueId(), session);
@@ -460,13 +679,107 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
     }
 
     /**
+     * Restores the latest compatible provider-backed view, resolving its data afresh.
+     * @param viewer viewer
+     * @return whether a previous authorized view was restored
+     */
+    public boolean goBack(Player viewer) {
+        requireMainThread();
+        MenuSession current = sessions.get(viewer.getUniqueId());
+        if (current == null || !valid(current)) return false;
+        HistoryView prior;
+        while ((prior = current.sceneSession.history.pop()) != null) {
+            if (!DisplayFrame.allowed(viewer, prior.definition().permission()) || !prior.access().test(viewer)) continue;
+            try {
+                List<DisplayEntry> entries = authorized(viewer, providers.resolve(prior.definition().data().provider(), prior.context()));
+                if (sessions.get(viewer.getUniqueId()) != current || !valid(current)) return false;
+                Map<String, DisplayAreaState> areas = resolveAreas(viewer, prior.definition(), prior.context(), prior.areas());
+                if (sessions.get(viewer.getUniqueId()) != current || !valid(current) || !prior.access().test(viewer)) return false;
+                DisplayFrame frame = DisplayFrame.compile(viewer, prior.definition(), prior.definition().data().apply(entries, prior.view()), prior.page(), prior.view(), areas);
+                MenuSession replacement = new MenuSession(current, prior.definition(), entries, frame, prior.access());
+                replacement.view = prior.view();
+                replacement.dataContext = prior.context();
+                replacement.areas.putAll(areas);
+                current.sceneSession.backend.resetGestures();
+                current.sceneSession.backend.hover(null);
+                current.sceneSession.backend.render(frame);
+                if (!sessions.transfer(viewer.getUniqueId(), current, replacement)) throw new IllegalStateException("View changed during back navigation");
+                updateHover(replacement, replacement.sceneSession.cursor == null ? viewer.getEyeLocation() : null);
+                return true;
+            } catch (RuntimeException | LinkageError failure) {
+                owner.getLogger().log(Level.WARNING, "Failed to restore prior Display view", failure);
+                close(viewer);
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Selects the independent data area beneath the detached cursor for held-slot scrolling.
+     * @param session current view
+     * @return area name or main viewport
+     */
+    private static String scrollArea(MenuSession session) {
+        var cursor = session.sceneSession.cursor;
+        if (cursor != null) for (String id : session.areas.keySet())
+            if (session.definition.areas().get(id).grid().bounds().contains(cursor.x(), cursor.y())) return id;
+        return "main";
+    }
+
+    /**
+     * Resolves the currently clamped page of a viewport.
+     * @param session active view
+     * @param area viewport name
+     * @return zero-based page, or zero when absent
+     */
+    private static int currentPage(MenuSession session, String area) {
+        if (area.equals("main")) return session.frame.page().page();
+        var page = session.frame.areaPages().get(area);
+        return page == null ? 0 : page.page();
+    }
+
+    /**
+     * Navigates one viewport without changing the others.
      * @param session current session
+     * @param area data viewport
      * @param requested next page index
      */
-    private void page(MenuSession session, int requested) {
+    private void page(MenuSession session, String area, int requested) {
+        if (!area.equals("main")) {
+            DisplayAreaState state = session.areas.get(area);
+            if (state == null) return;
+            var configured = session.definition.areas().get(area);
+            int next = new DisplayAreaState(state.rows(), state.view(), requested).window(session.viewer, configured).page().page();
+            if (next == currentPage(session, area)) return;
+            session.areas.put(area, new DisplayAreaState(state.rows(), state.view(), next));
+            rebuild(session, session.frame.page().page());
+            return;
+        }
         Grid grid = session.definition.grid();
-        if (grid == null || grid.window(session.entries.size(), requested).page() == session.frame.page().page()) return;
-        DisplayFrame frame = DisplayFrame.compile(session.viewer, session.definition, session.entries, requested);
+        if (grid == null) return;
+        List<DisplayEntry> visible = session.definition.data().apply(authorized(session.viewer, session.entries), session.view);
+        if (grid.window(visible.size(), requested).page() == session.frame.page().page()) return;
+        DisplayFrame frame = DisplayFrame.compile(session.viewer, session.definition, visible, requested, session.view, session.areas);
+        render(session, frame);
+    }
+
+    /**
+     * Rebuilds the visible frame after an independent area changes.
+     * @param session current session
+     * @param page primary page to retain
+     */
+    private void rebuild(MenuSession session, int page) {
+        var visible = session.definition.data().apply(authorized(session.viewer, session.entries), session.view);
+        render(session, DisplayFrame.compile(session.viewer, session.definition, visible, page, session.view, session.areas));
+    }
+
+    /**
+     * Applies a newly compiled frame to the existing scene.
+     * @param session current view
+     * @param frame next frame
+     */
+    private void render(MenuSession session, DisplayFrame frame) {
         session.sceneSession.backend.hover(null);
         session.hovered = null;
         session.sceneSession.backend.render(frame);
@@ -667,6 +980,23 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
     /** Trusted server-side context; the value is resolved from the registered template, never a client payload. */
     public record ActionContext(Player player, String value, Runnable closeSession) { }
 
+    /** Server-owned arguments for a registered source; never populated directly from client packets. */
+    public record DataContext(Player viewer, Map<String, ?> arguments) {
+        /**
+         * Freezes trusted scalar arguments for subsequent refresh.
+         * @param viewer viewer
+         * @param arguments server-owned arguments
+         */
+        public DataContext { Objects.requireNonNull(viewer); arguments = MenuData.snapshot(arguments); }
+    }
+
+    /** Retained provider context and viewport, without a stale data snapshot or transport reference. */
+    private record HistoryView(DisplayMenuDefinition definition, Predicate<Player> access, DataContext context, String view, int page,
+                               Map<String, AreaPosition> areas) { }
+
+    /** Lightweight saved position of one independent area. */
+    private record AreaPosition(String view, int page) { }
+
     /** Scene infrastructure that survives compatible view changes. Confined to the primary thread. */
     private static final class SceneSession {
         private final CanvasGeometry geometry;
@@ -676,6 +1006,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         private final VirtualCursor cursor;
         private final long expiresAt;
         private final SessionCoordinator.Lease lease;
+        private final MenuHistory<HistoryView> history = new MenuHistory<>(8);
 
         /**
          * Creates an owned scene with its immutable lifetime, origin and ownership token.
@@ -712,6 +1043,9 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
         private final List<DisplayEntry> entries;
         private final SceneSession sceneSession;
         private DisplayFrame frame;
+        private String view;
+        private DataContext dataContext;
+        private final Map<String, DisplayAreaState> areas = new LinkedHashMap<>();
         private Location lastEye;
         private String hovered;
         private long nextClick;
@@ -734,6 +1068,7 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
             this.entries = entries;
             this.sceneSession = sceneSession;
             this.frame = frame;
+            this.view = definition.data().defaultView();
         }
 
         /**

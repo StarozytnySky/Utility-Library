@@ -28,6 +28,8 @@ public final class CoreSmoke {
         pages();
         geometry();
         layouts();
+        dataViews();
+        history();
         cursor();
         mouse();
         hud();
@@ -168,8 +170,69 @@ public final class CoreSmoke {
         LayoutTree.Element<String> nested = square;
         for (int i = 0; i < 17; i++)
             nested = new LayoutTree.Element<>("n" + i, box(0, 0, 100, 100), "", LayoutTree.Layout.absolute(), List.of(nested), null);
+        var flex = new LayoutTree.Layout(LayoutTree.Mode.FLEX, 0, 20, 1, LayoutTree.Alignment.CENTER);
+        var small = new LayoutTree.Box(new LayoutTree.Length(0, false), new LayoutTree.Length(0, false), new LayoutTree.Length(100, true),
+                new LayoutTree.Length(50, true), 5, LayoutTree.Alignment.START, LayoutTree.Alignment.START, 1);
+        var large = new LayoutTree.Box(small.x(), small.y(), small.width(), small.height(), 5, small.anchorX(), small.anchorY(), 2);
+        var flexed = LayoutTree.compile(root, flex, List.of(leaf("a", small, ""), leaf("b", large, "")));
+        check(flexed.get(0).bounds().equals(new Rect(5, 27.5, 50, 45)));
+        check(flexed.get(1).bounds().equals(new Rect(85, 27.5, 110, 45)));
+        var anchored = new LayoutTree.Box(new LayoutTree.Length(10, false), new LayoutTree.Length(0, false), new LayoutTree.Length(40, false),
+                new LayoutTree.Length(20, false), 5, LayoutTree.Alignment.END, LayoutTree.Alignment.CENTER, 1);
+        check(LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(leaf("anchor", anchored, ""))).getFirst().bounds().equals(new Rect(145, 40, 40, 20)));
+        rejects(() -> LayoutTree.compile(root, flex, List.of(leaf("anchor", anchored, ""))));
         var tooDeep = nested;
         rejects(() -> LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(tooDeep)));
+    }
+
+    /** Tests typed numeric sorting, missing values, immutable snapshots and bounded source registration. */
+    private static void dataViews() {
+        var first = Map.<String, Object>of("name", "B", "chance", 2.5, "rarity", 3);
+        var second = Map.<String, Object>of("name", "A", "chance", 10, "rarity", 5);
+        var hidden = Map.<String, Object>of("name", "C", "rarity", 1);
+        var rows = List.of(first, hidden, second);
+        var descending = new MenuData.View(List.of(), "chance", MenuData.Order.DESC);
+        check(descending.apply(rows, value -> value).equals(List.of(second, first, hidden)));
+        check(new MenuData.View(List.of(), "chance", MenuData.Order.ASC).apply(rows, value -> value).equals(List.of(first, second, hidden)));
+        var rare = new MenuData.Condition("rarity", MenuData.Operator.GE, 3);
+        check(rare.test(first) && rare.test(second) && !rare.test(hidden));
+        check(!rare.test(Map.of("rarity", "5")));
+        check(!new MenuData.Condition("chance", MenuData.Operator.NE, 0).test(hidden));
+        check(new MenuData.Condition("name", MenuData.Operator.CONTAINS, "B").test(first));
+        check(new MenuData.Condition("chance", MenuData.Operator.EXISTS, null).test(second));
+        check(!new MenuData.Condition("chance", MenuData.Operator.EXISTS, null).test(hidden));
+        check(new MenuData.View(List.of(rare), "chance", MenuData.Order.DESC).apply(rows, value -> value).equals(List.of(second, first)));
+        var mutable = new java.util.HashMap<String, Object>();
+        mutable.put("balance", 1);
+        var snapshot = MenuData.snapshot(mutable);
+        mutable.put("balance", 5);
+        check(snapshot.get("balance").equals(1));
+        rejects(() -> MenuData.snapshot(Map.of("id", "reserved")));
+        rejects(() -> MenuData.snapshot(Map.of("bad", Double.NaN)));
+        rejects(() -> MenuData.snapshot(Map.of("bad", new StringBuilder())));
+        rejects(() -> new MenuData.Condition("chance", MenuData.Operator.EXISTS, 1));
+        var providers = new DataProviderRegistry<String, List<String>>();
+        providers.register("test:rows", List::of);
+        check(providers.contains("test:rows"));
+        check(providers.resolve("test:rows", "row").equals(List.of("row")));
+        rejects(() -> providers.register("test:rows", List::of));
+        rejects(() -> providers.resolve("test:missing", "row"));
+        rejects(() -> providers.register("unqualified", List::of));
+        var mixed = List.of(Map.<String, Object>of("x", 1), Map.<String, Object>of("x", "x"), Map.<String, Object>of("x", true));
+        check(new MenuData.View(List.of(), "x", MenuData.Order.DESC).apply(mixed, value -> value).equals(mixed));
+    }
+
+    /** Exercises bounded LIFO navigation and release of old views. */
+    private static void history() {
+        var history = new MenuHistory<String>(2);
+        history.push("a"); history.push("b"); history.push("c");
+        check(history.size() == 2);
+        check("c".equals(history.pop()));
+        check("b".equals(history.pop()));
+        check(history.pop() == null);
+        history.push("d"); history.clear();
+        check(history.size() == 0);
+        rejects(() -> new MenuHistory<>(0));
     }
 
     /**

@@ -1,6 +1,7 @@
 package org.broken.arrow.library.menu.display;
 
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
+import org.broken.arrow.library.menu.core.MenuData;
 import org.broken.arrow.library.menu.core.LayoutTree.*;
 import org.broken.arrow.library.menu.display.DisplayComponentTree.Style;
 import org.broken.arrow.library.menu.display.DisplayMenuDefinition.*;
@@ -18,6 +19,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.Map;
+import java.util.LinkedHashMap;
 
 /** Strict YAML compiler for the initial Display Menu schema. */
 public final class DisplayMenuYaml {
@@ -47,7 +50,8 @@ public final class DisplayMenuYaml {
      * @return compiled definition
      */
     public static DisplayMenuDefinition compile(String id, ConfigurationSection root) {
-        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key");
+        keys(root, "Enabled", "Permission", "Canvas", "Input", "Components", "Grid", "Max_Entities", "Camera", "Debug", "Require_Client_Detector", "Fallback", "HUD", "Back_Action_Key", "Data", "Templates", "Data_Areas");
+        root = expandTemplates(root);
         ConfigurationSection c = section(root, "Canvas");
         keys(c, "Width", "Height", "World_Width", "World_Height", "Distance", "Layer_Step", "View_Range", "Block_Light", "Sky_Light");
         Canvas canvas = new Canvas(integer(c, "Width", 1000), integer(c, "Height", 700),
@@ -59,19 +63,16 @@ public final class DisplayMenuYaml {
                 enumeration(i, "Close", Close.class, Close.SWAP_HAND), integer(i, "Click_Cooldown", 4),
                 number(i, "Max_Movement", .35), bool(i, "Close_On_Damage", true));
         List<Node> nodes = tree(section(root, "Components")).compile(canvas.logicalWidth(), canvas.logicalHeight());
-        Grid grid = null;
-        if (root.contains("Grid")) {
-            ConfigurationSection g = section(root, "Grid");
-            keys(g, "X", "Y", "Width", "Height", "Columns", "Rows", "Gap", "Navigation", "Template");
-            Rect bounds = rect(g);
-            int columns = integer(g, "Columns", 1), rows = integer(g, "Rows", 1);
-            double gap = number(g, "Gap", 0);
-            if (columns < 1 || rows < 1 || (long) columns * rows > 256 || gap < 0)
-                throw invalid(g, "Columns/Rows/Gap", "invalid grid dimensions");
-            double cellWidth = (bounds.width() - gap * (columns - 1)) / columns;
-            double cellHeight = (bounds.height() - gap * (rows - 1)) / rows;
-            grid = new Grid(bounds, columns, rows, gap,
-                    enumeration(g, "Navigation", GridNavigation.class, GridNavigation.PAGED), tree(section(g, "Template")).compile(cellWidth, cellHeight));
+        Grid grid = root.contains("Grid") ? grid(section(root, "Grid")) : null;
+        Map<String, Area> areas = new LinkedHashMap<>();
+        if (root.contains("Data_Areas")) {
+            ConfigurationSection definitions = section(root, "Data_Areas");
+            if (definitions.getKeys(false).size() > 8) throw invalid(root, "Data_Areas", "too many areas");
+            for (String key : definitions.getKeys(false)) {
+                ConfigurationSection area = section(definitions, key);
+                keys(area, "Grid", "Data", "Permission");
+                areas.put(key, new Area(grid(section(area, "Grid")), data(area), string(area, "Permission", "")));
+            }
         }
         DisplayCameraDefinition camera = camera(root);
         boolean logOpenResult = false;
@@ -92,7 +93,7 @@ public final class DisplayMenuYaml {
         }
         DisplayHudDefinition hud = hud(root);
         return new DisplayMenuDefinition(id, bool(root, "Enabled", false), string(root, "Permission", ""), canvas, input,
-                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""));
+                nodes, grid, integer(root, "Max_Entities", 128), camera, logOpenResult, bool(root, "Require_Client_Detector", false), fallback, hud, string(root, "Back_Action_Key", ""), data(root), areas);
     }
 
     /**
@@ -148,7 +149,7 @@ public final class DisplayMenuYaml {
      * @return declarative tree rooted in absolute canvas coordinates
      */
     private static DisplayComponentTree tree(ConfigurationSection parent) {
-        return new DisplayComponentTree(Layout.absolute(), elements(parent, 0, new int[1]));
+        return new DisplayComponentTree(Layout.absolute(), elements(parent, 0, new int[1], List.of()));
     }
 
     /**
@@ -156,9 +157,10 @@ public final class DisplayMenuYaml {
      * @param parent component section
      * @param depth current nesting depth
      * @param count shared element counter
+     * @param inherited ancestor visibility conditions
      * @return immutable enabled elements
      */
-    private static List<Element<Style>> elements(ConfigurationSection parent, int depth, int[] count) {
+    private static List<Element<Style>> elements(ConfigurationSection parent, int depth, int[] count, List<MenuData.Condition> inherited) {
         int size = parent.getKeys(false).size();
         if (depth > 16 || size > 256 || size > 1024 - count[0])
             throw new IllegalArgumentException("Component tree limit exceeded: " + parent.getCurrentPath());
@@ -168,18 +170,22 @@ public final class DisplayMenuYaml {
             ConfigurationSection n = section(parent, id);
             String type = string(n, "Type", "");
             boolean area = type.equalsIgnoreCase("AREA");
-            if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components");
-            else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value");
+            if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components", "Margin", "Anchor_X", "Anchor_Y", "Weight", "Visibility");
+            else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value", "Actions", "Area", "Visibility", "Requirements", "Margin", "Anchor_X", "Anchor_Y", "Weight");
             if (!bool(n, "Enabled", true)) continue;
             Box box = new Box(length(n, "X", new Length(0, false)), length(n, "Y", new Length(0, false)),
-                    length(n, "Width", null), length(n, "Height", null));
+                    length(n, "Width", null), length(n, "Height", null), number(n, "Margin", 0),
+                    enumeration(n, "Anchor_X", Alignment.class, Alignment.START), enumeration(n, "Anchor_Y", Alignment.class, Alignment.START), number(n, "Weight", 1));
+            var visibility = new ArrayList<>(inherited);
+            visibility.addAll(conditions(n, "Visibility"));
+            if (visibility.size() > 64) throw invalid(n, "Visibility", "too many inherited conditions");
             String permission = string(n, "Permission", "");
             if (area) {
                 Layout layout = n.contains("Layout") ? layout(section(n, "Layout")) : Layout.absolute();
-                result.add(new Element<>(id, box, permission, layout, elements(section(n, "Components"), depth + 1, count), null));
+                result.add(new Element<>(id, box, permission, layout, elements(section(n, "Components"), depth + 1, count, visibility), null));
             } else {
                 Kind kind = enumeration(n, "Type", Kind.class, null);
-                result.add(new Element<>(id, box, permission, null, List.of(), style(n, kind)));
+                result.add(new Element<>(id, box, permission, null, List.of(), style(n, kind, visibility)));
             }
         }
         return List.copyOf(result);
@@ -218,9 +224,10 @@ public final class DisplayMenuYaml {
      * Parses render and action properties independently of layout placement.
      * @param n component section
      * @param kind leaf type
+     * @param visibility inherited and local visibility conditions
      * @return immutable leaf style
      */
-    private static Style style(ConfigurationSection n, Kind kind) {
+    private static Style style(ConfigurationSection n, Kind kind, List<MenuData.Condition> visibility) {
         TextStyle text = null;
         if (kind == Kind.LABEL || kind == Kind.BUTTON) {
             ConfigurationSection t = section(n, "Text");
@@ -247,10 +254,168 @@ public final class DisplayMenuYaml {
         if ((kind == Kind.LABEL || kind == Kind.ITEM) && (!block.isBlank() || !hover.isBlank() || !disabled.isBlank()))
             throw invalid(n, "Block", "not supported for this component");
         if (kind != Kind.BUTTON && (!hover.isBlank() || !disabled.isBlank())) throw invalid(n, "Hover_Block", "only buttons have states");
-        Action action = new Action(enumeration(n, "Action_Type", ActionType.class, ActionType.NONE),
-                string(n, "Action_Key", ""), string(n, "Value", ""));
+        Action action = action(n);
         return new Style(kind, integer(n, "Layer", 1), string(n, "Interaction_Permission", ""),
-                block, hover, disabled, number(n, "Thickness", .003), text, item, action);
+                block, hover, disabled, number(n, "Thickness", .003), text, item, action, visibility, conditions(n, "Requirements"));
+    }
+
+    /**
+     * Compiles a bounded repeating viewport, independently of other data areas.
+     * @param g grid section
+     * @return compiled grid
+     */
+    private static Grid grid(ConfigurationSection g) {
+        keys(g, "X", "Y", "Width", "Height", "Columns", "Rows", "Gap", "Navigation", "Template");
+        Rect bounds = rect(g);
+        int columns = integer(g, "Columns", 1), rows = integer(g, "Rows", 1);
+        double gap = number(g, "Gap", 0);
+        if (columns < 1 || rows < 1 || (long) columns * rows > 256 || gap < 0)
+            throw invalid(g, "Columns/Rows/Gap", "invalid grid dimensions");
+        double cellWidth = (bounds.width() - gap * (columns - 1)) / columns;
+        double cellHeight = (bounds.height() - gap * (rows - 1)) / rows;
+        return new Grid(bounds, columns, rows, gap, enumeration(g, "Navigation", GridNavigation.class, GridNavigation.PAGED),
+                tree(section(g, "Template")).compile(cellWidth, cellHeight));
+    }
+
+    /**
+     * Compiles the trusted source and named typed data views.
+     * @param root root section
+     * @return validated data policy
+     */
+    private static Data data(ConfigurationSection root) {
+        if (!root.contains("Data")) return Data.empty();
+        ConfigurationSection data = section(root, "Data");
+        keys(data, "Provider", "Default_View", "Views");
+        Map<String, MenuData.View> views = new LinkedHashMap<>();
+        if (data.contains("Views")) {
+            ConfigurationSection definitions = section(data, "Views");
+            for (String id : definitions.getKeys(false)) {
+                ConfigurationSection view = section(definitions, id);
+                keys(view, "Filters", "Sort_Field", "Order");
+                views.put(id, new MenuData.View(conditions(view, "Filters"), string(view, "Sort_Field", ""),
+                        enumeration(view, "Order", MenuData.Order.class, MenuData.Order.ASC)));
+            }
+        }
+        return new Data(string(data, "Provider", ""), string(data, "Default_View", ""), views);
+    }
+
+    /**
+     * Compiles an AND group of typed conditions without expression evaluation.
+     * @param parent parent section
+     * @param key group property
+     * @return immutable conditions
+     */
+    private static List<MenuData.Condition> conditions(ConfigurationSection parent, String key) {
+        if (!parent.contains(key)) return List.of();
+        ConfigurationSection group = section(parent, key);
+        if (group.getKeys(false).size() > 32) throw invalid(parent, key, "too many conditions");
+        List<MenuData.Condition> result = new ArrayList<>();
+        for (String id : group.getKeys(false)) {
+            ConfigurationSection rule = section(group, id);
+            keys(rule, "Field", "Operator", "Value");
+            result.add(new MenuData.Condition(string(rule, "Field", ""), enumeration(rule, "Operator", MenuData.Operator.class, MenuData.Operator.EQ), rule.get("Value")));
+        }
+        return List.copyOf(result);
+    }
+
+    /**
+     * Compiles a single action or an ordered named sequence.
+     * @param node component section
+     * @return validated action descriptor
+     */
+    private static Action action(ConfigurationSection node) {
+        if (!node.contains("Actions")) return singleAction(node);
+        if (node.contains("Action_Type") || node.contains("Action_Key") || node.contains("Value") || node.contains("Area"))
+            throw invalid(node, "Actions", "cannot combine single action and sequence");
+        ConfigurationSection sequence = section(node, "Actions");
+        List<Action> steps = new ArrayList<>();
+        for (String id : sequence.getKeys(false)) {
+            ConfigurationSection step = section(sequence, id);
+            keys(step, "Action_Type", "Action_Key", "Value", "Area");
+            steps.add(singleAction(step));
+        }
+        return new Action(ActionType.SEQUENCE, "", "", steps);
+    }
+
+    /**
+     * Compiles one trusted action descriptor.
+     * @param source action section
+     * @return single action
+     */
+    private static Action singleAction(ConfigurationSection source) {
+        return new Action(enumeration(source, "Action_Type", ActionType.class, ActionType.NONE),
+                string(source, "Action_Key", ""), string(source, "Value", ""), List.of(), string(source, "Area", ""));
+    }
+
+    /**
+     * Resolves named component templates on a detached configuration copy before strict compilation.
+     * @param root source configuration
+     * @return expanded configuration
+     */
+    private static ConfigurationSection expandTemplates(ConfigurationSection root) {
+        if (!root.contains("Templates")) return root;
+        ConfigurationSection templates = section(root, "Templates");
+        if (templates.getKeys(false).size() > 128) throw invalid(root, "Templates", "too many templates");
+        YamlConfiguration copy = new YamlConfiguration();
+        int[] count = {0};
+        for (String key : root.getKeys(false)) {
+            if (key.equals("Templates")) continue;
+            Object raw = root.get(key);
+            write(copy, key, raw instanceof ConfigurationSection child ? expand(child, templates, 0, count) : raw);
+        }
+        return copy;
+    }
+
+    /**
+     * Expands nested sections and Use_Template references, with bounded recursion and expansion.
+     * @param source source section
+     * @param templates named templates
+     * @param depth expansion depth
+     * @param count shared expansion counter
+     * @return independent map suitable for YAML compilation
+     */
+    private static Map<String, Object> expand(ConfigurationSection source, ConfigurationSection templates, int depth, int[] count) {
+        if (depth > 48 || ++count[0] > 8192) throw invalid(source, "Use_Template", "template expansion limit or cycle");
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (source.contains("Use_Template")) {
+            String name = string(source, "Use_Template", "");
+            if (!name.matches("[A-Za-z0-9_-]{1,64}")) throw invalid(source, "Use_Template", "invalid template name");
+            result.putAll(expand(section(templates, name), templates, depth + 1, count));
+        }
+        for (String key : source.getKeys(false)) {
+            if (key.equals("Use_Template")) continue;
+            Object raw = source.get(key);
+            Object value = raw instanceof ConfigurationSection child ? expand(child, templates, depth + 1, count) : raw;
+            result.put(key, merge(result.get(key), value));
+        }
+        return result;
+    }
+
+    /**
+     * Writes expanded maps as genuine Bukkit configuration sections.
+     * @param target destination section
+     * @param key local property
+     * @param value expanded property
+     */
+    private static void write(ConfigurationSection target, String key, Object value) {
+        if (value instanceof Map<?, ?> map) {
+            ConfigurationSection child = target.createSection(key);
+            map.forEach((name, entry) -> write(child, (String) name, entry));
+        } else target.set(key, value);
+    }
+
+    /**
+     * Merges nested template overrides; scalars and lists are replaced rather than appended.
+     * @param base inherited value
+     * @param override overriding value
+     * @return merged value
+     */
+    private static Object merge(Object base, Object override) {
+        if (!(base instanceof Map<?, ?> first) || !(override instanceof Map<?, ?> second)) return override;
+        Map<String, Object> result = new LinkedHashMap<>();
+        first.forEach((key, value) -> result.put((String) key, value));
+        second.forEach((key, value) -> result.put((String) key, merge(result.get(key), value)));
+        return result;
     }
 
     /**

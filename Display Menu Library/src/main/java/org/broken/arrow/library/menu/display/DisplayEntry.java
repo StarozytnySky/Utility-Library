@@ -1,5 +1,6 @@
 package org.broken.arrow.library.menu.display;
 
+import org.broken.arrow.library.menu.core.MenuData;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
@@ -8,7 +9,7 @@ import java.util.Objects;
 import java.util.function.Supplier;
 
 /** Immutable entry data with a lazy, main-thread item model provider. */
-public record DisplayEntry(String id, String permission, String bypassPermission, Map<String, String> values,
+public record DisplayEntry(String id, String permission, String bypassPermission, Map<String, ?> values,
                            Supplier<ItemStack> itemProvider) {
     /**
      * Takes a defensive snapshot of text data without creating off-page item models.
@@ -22,11 +23,7 @@ public record DisplayEntry(String id, String permission, String bypassPermission
         if (id == null || id.isBlank() || id.length() > 256) throw new IllegalArgumentException("Invalid entry ID");
         Objects.requireNonNull(permission);
         Objects.requireNonNull(bypassPermission);
-        values = Map.copyOf(values);
-        for (var entry : values.entrySet()) {
-            if (!entry.getKey().matches("[a-z0-9_-]+") || entry.getKey().equals("id") || entry.getValue().length() > 4096)
-                throw new IllegalArgumentException("Invalid entry binding: " + entry.getKey());
-        }
+        values = MenuData.snapshot(values);
     }
 
     /**

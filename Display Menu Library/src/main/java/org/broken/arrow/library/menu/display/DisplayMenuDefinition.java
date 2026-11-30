@@ -6,7 +6,12 @@ import org.bukkit.Material;
 import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.TextDisplay;
 
+import org.broken.arrow.library.menu.core.MenuData;
+
 import java.util.HashSet;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -15,7 +20,7 @@ import java.util.Set;
 public record DisplayMenuDefinition(String id, boolean enabled, String permission, Canvas canvas,
                                     Input input, List<Node> components, Grid grid, int maxEntities,
                                     DisplayCameraDefinition camera, boolean logOpenResult, boolean requireClientDetector,
-                                    List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey) {
+                                    List<DisplayFallback> fallback, DisplayHudDefinition hud, String backActionKey, Data data, Map<String, Area> areas) {
     /**
      * Validates the definition and its worst-case visible entity budget.
      * @param id menu identifier
@@ -32,6 +37,8 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      * @param fallback ordered alternate display strategies
      * @param hud optional client-only overlay policy
      * @param backActionKey optional trusted back action invoked by the swap-hand gesture
+     * @param data configured source and named views
+     * @param areas optional independently virtualized provider-backed grids
      */
     public DisplayMenuDefinition {
         if (id == null || id.isBlank() || maxEntities < 1 || maxEntities > 512)
@@ -42,6 +49,9 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
         Objects.requireNonNull(camera);
         Objects.requireNonNull(hud);
         Objects.requireNonNull(backActionKey);
+        Objects.requireNonNull(data);
+        areas = Collections.unmodifiableMap(new LinkedHashMap<>(areas));
+        if (areas.size() > 8) throw new IllegalArgumentException("Too many data areas");
         if (!backActionKey.isEmpty() && input.close() == Close.SWAP_HAND)
             throw new IllegalArgumentException("Back action conflicts with the swap-hand close gesture");
         fallback = List.copyOf(fallback);
@@ -56,6 +66,17 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             validateRect(grid.bounds(), canvas.logicalWidth(), canvas.logicalHeight());
             count += (long) grid.pageSize() * grid.template().stream().mapToLong(Node::primitiveCount).sum();
         }
+        for (var entry : areas.entrySet()) {
+            String key = entry.getKey();
+            Area area = entry.getValue();
+            if (!key.matches("[a-z0-9_]{1,32}") || key.equals("main")) throw new IllegalArgumentException("Invalid data area: " + key);
+            validateRect(area.grid().bounds(), canvas.logicalWidth(), canvas.logicalHeight());
+            if (grid != null && overlaps(grid.bounds(), area.grid().bounds())) throw new IllegalArgumentException("Overlapping data grids: " + key);
+            for (var other : areas.entrySet()) if (!key.equals(other.getKey()) && overlaps(area.grid().bounds(), other.getValue().grid().bounds()))
+                throw new IllegalArgumentException("Overlapping data grids: " + key + "/" + other.getKey());
+            count += (long) area.grid().pageSize() * area.grid().template().stream().mapToLong(Node::primitiveCount).sum();
+        }
+        if (!areas.isEmpty() && data.provider().isEmpty()) throw new IllegalArgumentException("Data areas require a primary provider");
         if (count > maxEntities) throw new IllegalArgumentException("Menu " + id + " exceeds entity budget: " + count + "/" + maxEntities);
     }
 
@@ -66,7 +87,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
      */
     public DisplayMenuDefinition withCamera(DisplayCameraDefinition replacement) {
         return new DisplayMenuDefinition(id, enabled, permission, canvas, input, components, grid, maxEntities,
-                replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey);
+                replacement, logOpenResult, requireClientDetector, List.of(), hud, backActionKey, data, areas);
     }
 
     /**
@@ -92,6 +113,67 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     private static void validateRect(Rect rect, double width, double height) {
         if (rect.x() < 0 || rect.y() < 0 || rect.x() + rect.width() > width + 1e-6 || rect.y() + rect.height() > height + 1e-6)
             throw new IllegalArgumentException("Component outside its parent canvas: " + rect);
+    }
+
+    /**
+     * Tests positive-area overlap between two independent data viewports.
+     * @param a first bounds
+     * @param b second bounds
+     * @return whether the viewports overlap
+     */
+    private static boolean overlaps(Rect a, Rect b) {
+        return a.x() < b.x() + b.width() && b.x() < a.x() + a.width()
+                && a.y() < b.y() + b.height() && b.y() < a.y() + a.height();
+    }
+
+    /** Independent provider-backed data viewport with its own filter and page state. */
+    public record Area(Grid grid, Data data, String permission) {
+        /**
+         * Requires an explicitly registered provider and valid viewport.
+         * @param grid compiled grid
+         * @param data independent provider and named views
+         * @param permission optional area access permission
+         */
+        public Area {
+            Objects.requireNonNull(grid);
+            Objects.requireNonNull(data);
+            Objects.requireNonNull(permission);
+            if (data.provider().isEmpty()) throw new IllegalArgumentException("Data area requires a provider");
+        }
+    }
+
+    /** Declarative data source and immutable named views. */
+    public record Data(String provider, String defaultView, Map<String, MenuData.View> views) {
+        /**
+         * Validates named views and an optional trusted provider reference.
+         * @param provider namespaced data provider, or empty for explicit snapshots
+         * @param defaultView initial named view, or empty for provider order
+         * @param views named immutable view specifications
+         */
+        public Data {
+            Objects.requireNonNull(provider);
+            Objects.requireNonNull(defaultView);
+            views = Map.copyOf(views);
+            if (views.size() > 32 || !provider.isEmpty() && !provider.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")
+                    || !defaultView.isEmpty() && !views.containsKey(defaultView)) throw new IllegalArgumentException("Invalid data source or default view");
+            for (String id : views.keySet()) if (!id.matches("[a-z0-9_-]{1,64}")) throw new IllegalArgumentException("Invalid data view: " + id);
+        }
+
+        /** @return an explicit snapshot without named views */
+        public static Data empty() { return new Data("", "", Map.of()); }
+
+        /**
+         * Applies a named view to the authorized snapshot.
+         * @param entries authorized entries
+         * @param view selected name, or empty for provider order
+         * @return filtered and sorted entries
+         */
+        public List<DisplayEntry> apply(List<DisplayEntry> entries, String view) {
+            if (view.isEmpty()) return entries;
+            MenuData.View selected = views.get(view);
+            if (selected == null) throw new IllegalArgumentException("Unknown data view: " + view);
+            return selected.apply(entries, DisplayEntry::values);
+        }
     }
 
     /** Physical plane and logical layout settings. */
@@ -146,20 +228,46 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     /** Initial declarative component types. */
     public enum Kind { PANEL, LABEL, BUTTON, ITEM, BLOCK }
     /** Built-in action types; custom actions must be registered by the owner. */
-    public enum ActionType { NONE, CLOSE, PREV_PAGE, NEXT_PAGE, CUSTOM }
+    public enum ActionType { NONE, CLOSE, PREV_PAGE, NEXT_PAGE, CUSTOM, SET_VIEW, REFRESH, BACK, SEQUENCE }
 
     /** Action descriptor with a trusted registry key and one optional value. */
-    public record Action(ActionType type, String key, String value) {
+    public record Action(ActionType type, String key, String value, List<Action> steps, String area) {
+        /**
+         * Constructs a single action without child steps.
+         * @param type action type
+         * @param key registered action key
+         * @param value literal or binding
+         */
+        public Action(ActionType type, String key, String value) { this(type, key, value, List.of(), ""); }
+
+        /**
+         * Creates an ordered or single action in the default viewport.
+         * @param type action type
+         * @param key registered action key
+         * @param value literal or binding
+         * @param steps ordered child actions
+         */
+        public Action(ActionType type, String key, String value, List<Action> steps) { this(type, key, value, steps, ""); }
+
         /**
          * Validates the action contract.
          * @param type action type
          * @param key registered custom action name
          * @param value literal or entry binding
+         * @param steps bounded ordered child actions
+         * @param area optional data viewport; empty inherits the component viewport
          */
         public Action {
             Objects.requireNonNull(type);
             Objects.requireNonNull(key);
             Objects.requireNonNull(value);
+            steps = List.copyOf(steps);
+            Objects.requireNonNull(area);
+            if (!area.isEmpty() && (!area.matches("[a-z0-9_]{1,32}") || type != ActionType.PREV_PAGE && type != ActionType.NEXT_PAGE && type != ActionType.SET_VIEW))
+                throw new IllegalArgumentException("Invalid action viewport");
+            if (type == ActionType.SEQUENCE ? steps.isEmpty() || steps.size() > 16 || steps.stream().anyMatch(a -> a.type() == ActionType.SEQUENCE) : !steps.isEmpty())
+                throw new IllegalArgumentException("Invalid action sequence");
+            if (type == ActionType.SET_VIEW && value.isBlank()) throw new IllegalArgumentException("SET_VIEW requires Value");
             if (type == ActionType.CUSTOM && key.isBlank()) throw new IllegalArgumentException("Custom action requires Action_Key");
         }
     }
@@ -213,7 +321,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     /** An immutable component definition. Block data is retained as a canonical string. */
     public record Node(String id, Kind kind, Rect bounds, int layer, List<String> permissions, String interactionPermission, String blockData,
                        String hoverBlockData, String disabledBlockData, double thickness, TextStyle text,
-                       ItemStyle item, Action action) {
+                       ItemStyle item, Action action, List<MenuData.Condition> visibility, List<MenuData.Condition> requirements) {
         /**
          * Validates render properties and component/action compatibility.
          * @param id local component identifier
@@ -229,6 +337,8 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
          * @param text optional text style
          * @param item optional item style
          * @param action action descriptor
+         * @param visibility inherited and local entry visibility conditions
+         * @param requirements entry interaction conditions
          */
         public Node {
             if (id == null || !id.matches("[A-Za-z0-9_-]{1,64}(/[A-Za-z0-9_-]{1,64}){0,16}") || layer < 0 || layer > 63
@@ -237,6 +347,8 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             Objects.requireNonNull(kind);
             Objects.requireNonNull(bounds);
             permissions = List.copyOf(permissions);
+            visibility = List.copyOf(visibility);
+            requirements = List.copyOf(requirements);
             Objects.requireNonNull(interactionPermission);
             Objects.requireNonNull(blockData);
             Objects.requireNonNull(hoverBlockData);
@@ -246,7 +358,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
                 throw new IllegalArgumentException("Missing block data: " + id);
             if ((kind == Kind.LABEL || kind == Kind.BUTTON) != (text != null)) throw new IllegalArgumentException("Invalid text component: " + id);
             if ((kind == Kind.ITEM) != (item != null)) throw new IllegalArgumentException("Invalid item component: " + id);
-            if (kind != Kind.BUTTON && (action.type() != ActionType.NONE || !interactionPermission.isEmpty())) throw new IllegalArgumentException("Only buttons accept actions: " + id);
+            if (kind != Kind.BUTTON && (action.type() != ActionType.NONE || !interactionPermission.isEmpty() || !requirements.isEmpty())) throw new IllegalArgumentException("Only buttons accept actions: " + id);
         }
 
         /** @return maximum number of primitives used by this node */

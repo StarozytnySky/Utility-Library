@@ -18,7 +18,7 @@ public final class LayoutTree {
     private LayoutTree() { }
 
     /** Container layout strategies; all coordinates grow rightward and downward. */
-    public enum Mode { ABSOLUTE, VERTICAL, HORIZONTAL, GRID, STACK }
+    public enum Mode { ABSOLUTE, VERTICAL, HORIZONTAL, GRID, STACK, FLEX }
     /** Cross-axis alignment in flow layouts, or both axes in stack/grid layouts. */
     public enum Alignment { START, CENTER, END }
 
@@ -43,19 +43,38 @@ public final class LayoutTree {
     }
 
     /** Placement relative to a parent content rectangle or allocated grid cell. */
-    public record Box(Length x, Length y, Length width, Length height) {
+    public record Box(Length x, Length y, Length width, Length height, double margin,
+                      Alignment anchorX, Alignment anchorY, double weight) {
+        /**
+         * Creates a placement without margins or explicit anchors.
+         * @param x horizontal offset
+         * @param y vertical offset
+         * @param width horizontal size
+         * @param height vertical size
+         */
+        public Box(Length x, Length y, Length width, Length height) {
+            this(x, y, width, height, 0, Alignment.START, Alignment.START, 1);
+        }
         /**
          * Requires an explicit immutable placement.
          * @param x horizontal offset
          * @param y vertical offset
          * @param width horizontal size
          * @param height vertical size
+         * @param margin uniform outer spacing
+         * @param anchorX absolute horizontal anchor
+         * @param anchorY absolute vertical anchor
+         * @param weight relative FLEX width
          */
         public Box {
             Objects.requireNonNull(x);
             Objects.requireNonNull(y);
             Objects.requireNonNull(width);
             Objects.requireNonNull(height);
+            Objects.requireNonNull(anchorX);
+            Objects.requireNonNull(anchorY);
+            if (!Double.isFinite(margin) || margin < 0 || !Double.isFinite(weight) || weight <= 0 || weight > 10000)
+                throw new IllegalArgumentException("Invalid margin or flex weight");
             if (width.value() <= 0 || height.value() <= 0) throw new IllegalArgumentException("Layout size must be positive");
         }
     }
@@ -158,6 +177,9 @@ public final class LayoutTree {
             if (cellWidth <= 0 || cellHeight <= 0) throw new IllegalArgumentException("Grid spacing consumes area: " + path);
         }
         double cursor = 0;
+        double flexWidth = width - Math.max(0, children.size() - 1) * layout.gap();
+        double weight = layout.mode() == Mode.FLEX ? children.stream().mapToDouble(child -> child.box().weight()).sum() : 1;
+        if (layout.mode() == Mode.FLEX && flexWidth <= 0) throw new IllegalArgumentException("Flex spacing consumes area: " + path);
         Set<String> ids = new HashSet<>();
         for (int index = 0; index < children.size(); index++) {
             Element<T> child = children.get(index);
@@ -167,9 +189,14 @@ public final class LayoutTree {
             if (layout.mode() == Mode.GRID)
                 slot = new Rect(content.x() + index % layout.columns() * (cellWidth + layout.gap()),
                         content.y() + index / layout.columns() * (cellHeight + layout.gap()), cellWidth, cellHeight);
+            if (layout.mode() == Mode.FLEX) {
+                double allocated = flexWidth * child.box().weight() / weight;
+                slot = new Rect(content.x() + cursor, content.y(), allocated, height);
+                cursor += allocated + layout.gap();
+            }
             Rect placed = place(slot, layout, child.box(), cursor, id);
-            if (layout.mode() == Mode.VERTICAL) cursor += placed.height() + layout.gap();
-            if (layout.mode() == Mode.HORIZONTAL) cursor += placed.width() + layout.gap();
+            if (layout.mode() == Mode.VERTICAL) cursor += placed.height() + 2 * child.box().margin() + layout.gap();
+            if (layout.mode() == Mode.HORIZONTAL) cursor += placed.width() + 2 * child.box().margin() + layout.gap();
             List<String> required = permissions;
             if (!child.permission().isEmpty() && !permissions.contains(child.permission())) {
                 var next = new ArrayList<>(permissions);
@@ -191,19 +218,28 @@ public final class LayoutTree {
      * @return absolute child rectangle
      */
     private static Rect place(Rect slot, Layout layout, Box box, double cursor, String id) {
-        double w = box.width().resolve(slot.width()), h = box.height().resolve(slot.height());
-        double x = box.x().resolve(slot.width()), y = box.y().resolve(slot.height());
+        double margin = box.margin();
+        double innerWidth = slot.width() - 2 * margin, innerHeight = slot.height() - 2 * margin;
+        if (innerWidth <= 0 || innerHeight <= 0) throw new IllegalArgumentException("Margin consumes slot: " + id);
+        double w = layout.mode() == Mode.FLEX ? innerWidth : box.width().resolve(innerWidth);
+        double h = box.height().resolve(innerHeight);
+        double x = box.x().resolve(innerWidth), y = box.y().resolve(innerHeight);
+        if (layout.mode() != Mode.ABSOLUTE && (box.anchorX() != Alignment.START || box.anchorY() != Alignment.START))
+            throw new IllegalArgumentException("Anchors require ABSOLUTE layout: " + id);
         if (layout.mode() != Mode.ABSOLUTE && (x != 0 || y != 0))
             throw new IllegalArgumentException("X/Y offsets require ABSOLUTE layout: " + id);
         switch (layout.mode()) {
-            case VERTICAL -> { x = align(slot.width() - w, layout.alignment()); y = cursor; }
-            case HORIZONTAL -> { x = cursor; y = align(slot.height() - h, layout.alignment()); }
-            case GRID, STACK -> { x = align(slot.width() - w, layout.alignment()); y = align(slot.height() - h, layout.alignment()); }
-            case ABSOLUTE -> { }
+            case VERTICAL -> { x = align(innerWidth - w, layout.alignment()); y = cursor; }
+            case HORIZONTAL -> { x = cursor; y = align(innerHeight - h, layout.alignment()); }
+            case GRID, STACK, FLEX -> { x = align(innerWidth - w, layout.alignment()); y = align(innerHeight - h, layout.alignment()); }
+            case ABSOLUTE -> {
+                x = align(innerWidth - w, box.anchorX()) + (box.anchorX() == Alignment.END ? -x : x);
+                y = align(innerHeight - h, box.anchorY()) + (box.anchorY() == Alignment.END ? -y : y);
+            }
         }
-        if (x < -EPSILON || y < -EPSILON || w <= 0 || h <= 0 || x + w > slot.width() + EPSILON || y + h > slot.height() + EPSILON)
+        if (x < -EPSILON || y < -EPSILON || w <= 0 || h <= 0 || x + w > innerWidth + EPSILON || y + h > innerHeight + EPSILON)
             throw new IllegalArgumentException("Component outside its layout slot: " + id);
-        return new Rect(slot.x() + Math.max(0, x), slot.y() + Math.max(0, y), w, h);
+        return new Rect(slot.x() + margin + Math.max(0, x), slot.y() + margin + Math.max(0, y), w, h);
     }
 
     /**
