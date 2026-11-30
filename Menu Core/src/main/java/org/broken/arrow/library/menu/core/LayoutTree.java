@@ -1,0 +1,218 @@
+package org.broken.arrow.library.menu.core;
+
+import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+/** Immutable, renderer-independent layout tree compiled once into absolute canvas rectangles. */
+public final class LayoutTree {
+    private static final int MAX_DEPTH = 16;
+    private static final int MAX_ELEMENTS = 1024;
+    private static final double EPSILON = 1e-6;
+
+    /** Prevents utility instantiation. */
+    private LayoutTree() { }
+
+    /** Container layout strategies; all coordinates grow rightward and downward. */
+    public enum Mode { ABSOLUTE, VERTICAL, HORIZONTAL, GRID, STACK }
+    /** Cross-axis alignment in flow layouts, or both axes in stack/grid layouts. */
+    public enum Alignment { START, CENTER, END }
+
+    /** A non-negative logical length, expressed in units or as a percentage (0-100). */
+    public record Length(double value, boolean percentage) {
+        /**
+         * Rejects non-finite, negative and out-of-range percentage lengths.
+         * @param value numeric magnitude
+         * @param percentage whether the magnitude is a percentage
+         */
+        public Length {
+            if (!Double.isFinite(value) || value < 0 || percentage && value > 100)
+                throw new IllegalArgumentException("Invalid layout length: " + value);
+        }
+
+        /**
+         * Converts the length relative to an available axis.
+         * @param available available logical size
+         * @return resolved length
+         */
+        public double resolve(double available) { return percentage ? available * (value / 100) : value; }
+    }
+
+    /** Placement relative to a parent content rectangle or allocated grid cell. */
+    public record Box(Length x, Length y, Length width, Length height) {
+        /**
+         * Requires an explicit immutable placement.
+         * @param x horizontal offset
+         * @param y vertical offset
+         * @param width horizontal size
+         * @param height vertical size
+         */
+        public Box {
+            Objects.requireNonNull(x);
+            Objects.requireNonNull(y);
+            Objects.requireNonNull(width);
+            Objects.requireNonNull(height);
+            if (width.value() <= 0 || height.value() <= 0) throw new IllegalArgumentException("Layout size must be positive");
+        }
+    }
+
+    /** Container policy. Padding and gap use logical canvas units. */
+    public record Layout(Mode mode, double padding, double gap, int columns, Alignment alignment) {
+        /**
+         * Validates layout policy and rejects settings that would otherwise be ignored.
+         * @param mode child placement strategy
+         * @param padding uniform inner inset
+         * @param gap spacing between flow children or grid cells
+         * @param columns grid columns, otherwise one
+         * @param alignment cross-axis or cell alignment
+         */
+        public Layout {
+            Objects.requireNonNull(mode);
+            Objects.requireNonNull(alignment);
+            if (!Double.isFinite(padding) || padding < 0 || !Double.isFinite(gap) || gap < 0 || columns < 1 || columns > 256
+                    || mode != Mode.GRID && columns != 1 || (mode == Mode.ABSOLUTE || mode == Mode.STACK) && gap != 0
+                    || mode == Mode.ABSOLUTE && alignment != Alignment.START)
+                throw new IllegalArgumentException("Invalid layout policy: " + mode);
+        }
+
+        /** @return default absolute placement without padding */
+        public static Layout absolute() { return new Layout(Mode.ABSOLUTE, 0, 0, 1, Alignment.START); }
+    }
+
+    /** A leaf with a caller-owned immutable value, or a non-rendering container with children. */
+    public record Element<T>(String id, Box box, String permission, Layout layout, List<Element<T>> children, T value) {
+        /**
+         * Freezes a local node and checks its leaf/container contract.
+         * @param id local stable identifier
+         * @param box placement within the parent
+         * @param permission optional inherited viewer permission
+         * @param layout container layout, or null for a leaf
+         * @param children immutable child definitions
+         * @param value leaf payload, or null for a container
+         */
+        public Element {
+            if (id == null || !id.matches("[A-Za-z0-9_-]{1,64}")) throw new IllegalArgumentException("Invalid layout ID: " + id);
+            Objects.requireNonNull(box);
+            Objects.requireNonNull(permission);
+            children = List.copyOf(children);
+            if ((layout == null) == (value == null) || layout == null && !children.isEmpty())
+                throw new IllegalArgumentException("Invalid leaf/container contract: " + id);
+        }
+    }
+
+    /** A flattened leaf with a stable full path and all inherited permissions. */
+    public record Resolved<T>(String id, Rect bounds, List<String> permissions, T value) {
+        /**
+         * Freezes the compiled permission chain.
+         * @param id slash-delimited component path
+         * @param bounds absolute rectangle
+         * @param permissions required permissions (AND)
+         * @param value original leaf payload
+         */
+        public Resolved { permissions = List.copyOf(permissions); }
+    }
+
+    /**
+     * Resolves the tree once, preserving declaration order and enforcing containment at every level.
+     * @param <T> immutable leaf value type
+     * @param root available canvas rectangle
+     * @param layout root placement policy
+     * @param children root elements
+     * @return immutable flat leaf list
+     */
+    public static <T> List<Resolved<T>> compile(Rect root, Layout layout, List<Element<T>> children) {
+        List<Resolved<T>> result = new ArrayList<>();
+        visit(root, layout, List.copyOf(children), "", List.of(), 0, new int[1], result);
+        return List.copyOf(result);
+    }
+
+    /**
+     * Resolves a container and recursively emits only its leaves.
+     * @param <T> leaf value type
+     * @param bounds outer container rectangle
+     * @param layout container policy
+     * @param children child definitions
+     * @param path parent identifier path
+     * @param permissions inherited permissions
+     * @param depth current nesting depth
+     * @param count shared element counter
+     * @param result output leaves
+     */
+    private static <T> void visit(Rect bounds, Layout layout, List<Element<T>> children, String path,
+                                  List<String> permissions, int depth, int[] count, List<Resolved<T>> result) {
+        if (depth > MAX_DEPTH || children.size() > MAX_ELEMENTS - count[0])
+            throw new IllegalArgumentException("Layout tree limit exceeded at " + path);
+        count[0] += children.size();
+        double width = bounds.width() - 2 * layout.padding(), height = bounds.height() - 2 * layout.padding();
+        if (width <= 0 || height <= 0) throw new IllegalArgumentException("Padding consumes area: " + path);
+        Rect content = new Rect(bounds.x() + layout.padding(), bounds.y() + layout.padding(), width, height);
+        int rows = Math.max(1, (children.size() + layout.columns() - 1) / layout.columns());
+        double cellWidth = width, cellHeight = height;
+        if (layout.mode() == Mode.GRID) {
+            cellWidth = (width - (layout.columns() - 1) * layout.gap()) / layout.columns();
+            cellHeight = (height - (rows - 1) * layout.gap()) / rows;
+            if (cellWidth <= 0 || cellHeight <= 0) throw new IllegalArgumentException("Grid spacing consumes area: " + path);
+        }
+        double cursor = 0;
+        Set<String> ids = new HashSet<>();
+        for (int index = 0; index < children.size(); index++) {
+            Element<T> child = children.get(index);
+            String id = path.isEmpty() ? child.id() : path + "/" + child.id();
+            if (!ids.add(child.id())) throw new IllegalArgumentException("Duplicate layout ID: " + id);
+            Rect slot = content;
+            if (layout.mode() == Mode.GRID)
+                slot = new Rect(content.x() + index % layout.columns() * (cellWidth + layout.gap()),
+                        content.y() + index / layout.columns() * (cellHeight + layout.gap()), cellWidth, cellHeight);
+            Rect placed = place(slot, layout, child.box(), cursor, id);
+            if (layout.mode() == Mode.VERTICAL) cursor += placed.height() + layout.gap();
+            if (layout.mode() == Mode.HORIZONTAL) cursor += placed.width() + layout.gap();
+            List<String> required = permissions;
+            if (!child.permission().isEmpty() && !permissions.contains(child.permission())) {
+                var next = new ArrayList<>(permissions);
+                next.add(child.permission());
+                required = List.copyOf(next);
+            }
+            if (child.layout() == null) result.add(new Resolved<>(id, placed, required, child.value()));
+            else visit(placed, child.layout(), child.children(), id, required, depth + 1, count, result);
+        }
+    }
+
+    /**
+     * Places one child into a validated slot using the parent layout policy.
+     * @param slot content rectangle or allocated grid cell
+     * @param layout parent layout
+     * @param box requested placement
+     * @param cursor consumed flow-axis distance
+     * @param id component path for diagnostics
+     * @return absolute child rectangle
+     */
+    private static Rect place(Rect slot, Layout layout, Box box, double cursor, String id) {
+        double w = box.width().resolve(slot.width()), h = box.height().resolve(slot.height());
+        double x = box.x().resolve(slot.width()), y = box.y().resolve(slot.height());
+        if (layout.mode() != Mode.ABSOLUTE && (x != 0 || y != 0))
+            throw new IllegalArgumentException("X/Y offsets require ABSOLUTE layout: " + id);
+        switch (layout.mode()) {
+            case VERTICAL -> { x = align(slot.width() - w, layout.alignment()); y = cursor; }
+            case HORIZONTAL -> { x = cursor; y = align(slot.height() - h, layout.alignment()); }
+            case GRID, STACK -> { x = align(slot.width() - w, layout.alignment()); y = align(slot.height() - h, layout.alignment()); }
+            case ABSOLUTE -> { }
+        }
+        if (x < -EPSILON || y < -EPSILON || w <= 0 || h <= 0 || x + w > slot.width() + EPSILON || y + h > slot.height() + EPSILON)
+            throw new IllegalArgumentException("Component outside its layout slot: " + id);
+        return new Rect(slot.x() + Math.max(0, x), slot.y() + Math.max(0, y), w, h);
+    }
+
+    /**
+     * Converts remaining space into an alignment offset.
+     * @param remaining unused axis length
+     * @param alignment requested alignment
+     * @return logical offset
+     */
+    private static double align(double remaining, Alignment alignment) {
+        return switch (alignment) { case START -> 0; case CENTER -> remaining / 2; case END -> remaining; };
+    }
+}

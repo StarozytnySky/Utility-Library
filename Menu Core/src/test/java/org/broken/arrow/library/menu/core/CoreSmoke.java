@@ -27,6 +27,7 @@ public final class CoreSmoke {
         checks = 0;
         pages();
         geometry();
+        layouts();
         cursor();
         mouse();
         hud();
@@ -104,6 +105,95 @@ public final class CoreSmoke {
         check(PageWindow.of(Integer.MAX_VALUE, Integer.MAX_VALUE - 1, 1).to() == Integer.MAX_VALUE);
         check(PageWindow.of(13, 6, 1).hasPrevious() && PageWindow.of(13, 6, 1).hasNext());
         rejects(() -> PageWindow.of(10, 0, 0));
+        check(PageWindow.sliding(13, 6, 3, 0).equals(new PageWindow(0, 4, 0, 6)));
+        check(PageWindow.sliding(13, 6, 3, 1).equals(new PageWindow(1, 4, 3, 9)));
+        check(PageWindow.sliding(13, 6, 3, 99).equals(new PageWindow(3, 4, 9, 13)));
+        check(PageWindow.sliding(0, 6, 3, 99).equals(new PageWindow(0, 1, 0, 0)));
+        check(PageWindow.sliding(6, 6, 3, 1).equals(new PageWindow(0, 1, 0, 6)));
+        check(PageWindow.sliding(Integer.MAX_VALUE, 6, 3, Integer.MAX_VALUE).to() == Integer.MAX_VALUE);
+        rejects(() -> PageWindow.sliding(10, 6, 7, 0));
+        rejects(() -> PageWindow.sliding(10, 6, 0, 0));
+        for (int size = 0; size < 60; size++) {
+            for (int stride = 1; stride <= 6; stride++) {
+                var last = PageWindow.sliding(size, 6, stride, Integer.MAX_VALUE);
+                check(last.to() == size && last.from() % stride == 0 && !last.hasNext());
+                if (last.hasPrevious()) check(PageWindow.sliding(size, 6, stride, last.page() - 1).to() < size);
+            }
+        }
+    }
+
+    /** Verifies layout offsets, nested permissions, stable paths and bounded geometry. */
+    private static void layouts() {
+        var root = new Rect(0, 0, 200, 100);
+        var left = leaf("left", box(0, 0, 40, 30), "button.use");
+        var right = leaf("right", box(0, 0, 60, 50), "");
+        var horizontal = new LayoutTree.Layout(LayoutTree.Mode.HORIZONTAL, 10, 5, 1, LayoutTree.Alignment.CENTER);
+        var area = new LayoutTree.Element<String>("toolbar", box(20, 10, 150, 80), "area.view", horizontal, List.of(left, right), null);
+        var resolved = LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(area));
+        check(resolved.size() == 2);
+        check(resolved.get(0).id().equals("toolbar/left"));
+        check(resolved.get(0).bounds().equals(new Rect(30, 35, 40, 30)));
+        check(resolved.get(1).bounds().equals(new Rect(75, 25, 60, 50)));
+        check(resolved.get(0).permissions().equals(List.of("area.view", "button.use")));
+        check(resolved.get(1).permissions().equals(List.of("area.view")));
+        check(LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(area)).equals(resolved));
+        var half = new LayoutTree.Box(new LayoutTree.Length(25, true), new LayoutTree.Length(10, true),
+                new LayoutTree.Length(50, true), new LayoutTree.Length(50, true));
+        check(LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(leaf("percent", half, ""))).get(0)
+                .bounds().equals(new Rect(50, 10, 100, 50)));
+        var vertical = new LayoutTree.Layout(LayoutTree.Mode.VERTICAL, 0, 5, 1, LayoutTree.Alignment.END);
+        var stacked = LayoutTree.compile(root, vertical, List.of(left, right));
+        check(stacked.get(0).bounds().equals(new Rect(160, 0, 40, 30)));
+        check(stacked.get(1).bounds().equals(new Rect(140, 35, 60, 50)));
+        var grid = new LayoutTree.Layout(LayoutTree.Mode.GRID, 0, 10, 2, LayoutTree.Alignment.CENTER);
+        var square = leaf("a", box(0, 0, 30, 30), "");
+        var second = leaf("b", box(0, 0, 30, 30), "");
+        var third = leaf("c", box(0, 0, 30, 30), "");
+        var gridded = LayoutTree.compile(root, grid, List.of(square, second, third));
+        check(gridded.get(0).bounds().equals(new Rect(32.5, 7.5, 30, 30)));
+        check(gridded.get(1).bounds().equals(new Rect(137.5, 7.5, 30, 30)));
+        check(gridded.get(2).bounds().equals(new Rect(32.5, 62.5, 30, 30)));
+        var stack = new LayoutTree.Layout(LayoutTree.Mode.STACK, 0, 0, 1, LayoutTree.Alignment.CENTER);
+        check(LayoutTree.compile(root, stack, List.of(left, right)).get(1).bounds().equals(new Rect(70, 25, 60, 50)));
+        rejects(() -> LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(left, left)));
+        rejects(() -> LayoutTree.compile(root, horizontal, List.of(leaf("offset", box(1, 0, 10, 10), ""))));
+        rejects(() -> LayoutTree.compile(root, horizontal, List.of(leaf("wide", box(0, 0, 190, 10), ""))));
+        rejects(() -> LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(leaf("outside", box(199, 0, 2, 1), ""))));
+        rejects(() -> new LayoutTree.Length(Double.NaN, false));
+        rejects(() -> new LayoutTree.Length(101, true));
+        rejects(() -> box(0, 0, 0, 1));
+        rejects(() -> new LayoutTree.Layout(LayoutTree.Mode.GRID, 0, 0, 0, LayoutTree.Alignment.START));
+        var empty = new LayoutTree.Element<String>("empty", box(0, 0, 10, 10), "", LayoutTree.Layout.absolute(), List.of(), null);
+        check(LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(empty)).isEmpty());
+        LayoutTree.Element<String> nested = square;
+        for (int i = 0; i < 17; i++)
+            nested = new LayoutTree.Element<>("n" + i, box(0, 0, 100, 100), "", LayoutTree.Layout.absolute(), List.of(nested), null);
+        var tooDeep = nested;
+        rejects(() -> LayoutTree.compile(root, LayoutTree.Layout.absolute(), List.of(tooDeep)));
+    }
+
+    /**
+     * Creates a literal placement for the layout fixture.
+     * @param x horizontal offset
+     * @param y vertical offset
+     * @param width logical width
+     * @param height logical height
+     * @return immutable placement
+     */
+    private static LayoutTree.Box box(double x, double y, double width, double height) {
+        return new LayoutTree.Box(new LayoutTree.Length(x, false), new LayoutTree.Length(y, false),
+                new LayoutTree.Length(width, false), new LayoutTree.Length(height, false));
+    }
+
+    /**
+     * Creates a simple immutable leaf for layout contract tests.
+     * @param id local identifier
+     * @param box placement
+     * @param permission optional visibility permission
+     * @return leaf node
+     */
+    private static LayoutTree.Element<String> leaf(String id, LayoutTree.Box box, String permission) {
+        return new LayoutTree.Element<>(id, box, permission, null, List.of(), id);
     }
 
     /** Verifies front-facing projection, reach and randomized coordinate round-trips. */

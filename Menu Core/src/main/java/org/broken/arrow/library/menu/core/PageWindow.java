@@ -22,11 +22,26 @@ public record PageWindow(int page, int pageCount, int from, int to) {
      * @return bounded window
      */
     public static PageWindow of(int size, int pageSize, int requested) {
-        if (size < 0 || pageSize <= 0) throw new IllegalArgumentException("Invalid page size");
-        int count = size == 0 ? 1 : (size - 1) / pageSize + 1;
+        return sliding(size, pageSize, pageSize, requested);
+    }
+
+    /**
+     * Computes a bounded sliding viewport, aligned to a row or column stride.
+     * The last window starts at the first aligned offset that includes the final entry.
+     * @param size total entry count
+     * @param windowSize maximum visible entries
+     * @param stride entry count moved by one step, no larger than the window
+     * @param requested requested zero-based step
+     * @return bounded window with an overlapping range where applicable
+     */
+    public static PageWindow sliding(int size, int windowSize, int stride, int requested) {
+        if (size < 0 || windowSize <= 0 || stride <= 0 || stride > windowSize)
+            throw new IllegalArgumentException("Invalid viewport size or stride");
+        long overflow = Math.max(0L, (long) size - windowSize);
+        int count = (int) (1 + (overflow + stride - 1) / stride);
         int page = Math.max(0, Math.min(requested, count - 1));
-        int from = page * pageSize;
-        return new PageWindow(page, count, from, (int) Math.min(size, (long) from + pageSize));
+        int from = page * stride;
+        return new PageWindow(page, count, from, (int) Math.min(size, (long) from + windowSize));
     }
 
     /** @return whether there is a previous page */

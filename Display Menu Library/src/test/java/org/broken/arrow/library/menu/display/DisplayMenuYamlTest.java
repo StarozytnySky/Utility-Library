@@ -182,6 +182,106 @@ final class DisplayMenuYamlTest {
     }
 
     /**
+     * Compiles nested areas with percentage lengths and inherited permission chains.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesNestedAreas() throws InvalidConfigurationException {
+        var definition = compile(VALID.substring(0, VALID.indexOf("Components:")) + """
+                Components:
+                  Toolbar:
+                    Type: AREA
+                    X: 100
+                    Y: 200
+                    Width: '50%'
+                    Height: 100
+                    Permission: test.area
+                    Layout:
+                      Type: VERTICAL
+                      Padding: 10
+                      Gap: 5
+                      Alignment: CENTER
+                    Components:
+                      Label:
+                        Type: LABEL
+                        Width: '50%'
+                        Height: 40
+                        Permission: test.label
+                        Text:
+                          Lines: ['Nested']
+                """);
+        var node = definition.components().getFirst();
+        assertEquals("Toolbar/Label", node.id());
+        assertEquals(new org.broken.arrow.library.menu.core.CanvasGeometry.Rect(230, 210, 240, 40), node.bounds());
+        assertEquals(java.util.List.of("test.area", "test.label"), node.permissions());
+    }
+
+    /** Rejects automatic-layout offsets and invalid percentages. */
+    @Test
+    void rejectsInvalidLayout() {
+        assertThrows(IllegalArgumentException.class, () -> compile(VALID.replace("Width: 1000\n    Height: 100", "Width: '101%'\n    Height: 100")));
+        String fixture = VALID.substring(0, VALID.indexOf("Components:")) + """
+                Components:
+                  Toolbar:
+                    Type: AREA
+                    Width: 100
+                    Height: 100
+                    Layout:
+                      Type: HORIZONTAL
+                    Components:
+                      Label:
+                        Type: LABEL
+                        X: 1
+                        Width: 50
+                        Height: 50
+                        Text:
+                          Lines: ['Invalid offset']
+                """;
+        assertThrows(IllegalArgumentException.class, () -> compile(fixture));
+    }
+
+    /**
+     * Verifies scroll window ordering, nested cell templates and the existing entity budget.
+     * @throws InvalidConfigurationException if the fixture is malformed
+     */
+    @Test
+    void compilesScrollingGrid() throws InvalidConfigurationException {
+        String fixture = VALID.replace("Max_Entities: 1", "Max_Entities: 7") + """
+                Grid:
+                  X: 0
+                  Y: 200
+                  Width: 600
+                  Height: 400
+                  Columns: 3
+                  Rows: 2
+                  Navigation: SCROLL_ROWS
+                  Template:
+                    Cell:
+                      Type: AREA
+                      Width: '100%'
+                      Height: '100%'
+                      Components:
+                        Label:
+                          Type: LABEL
+                          Width: '100%'
+                          Height: '100%'
+                          Text:
+                            Lines: ['<entry_id>']
+                """;
+        var grid = compile(fixture).grid();
+        assertEquals("Cell/Label", grid.template().getFirst().id());
+        assertEquals(3, grid.window(13, 1).from());
+        assertEquals(9, grid.window(13, 1).to());
+        assertEquals(1, grid.column(4));
+        assertEquals(1, grid.row(4));
+        var horizontal = compile(fixture.replace("SCROLL_ROWS", "SCROLL_COLUMNS")).grid();
+        assertEquals(2, horizontal.window(13, 1).from());
+        assertEquals(2, horizontal.column(4));
+        assertEquals(0, horizontal.row(4));
+        assertThrows(IllegalArgumentException.class, () -> compile(fixture.replace("Max_Entities: 7", "Max_Entities: 6")));
+    }
+
+    /**
      * Compiles the provided fixture.
      * @param source YAML document
      * @return compiled definition

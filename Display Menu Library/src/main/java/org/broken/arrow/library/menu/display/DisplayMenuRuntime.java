@@ -464,8 +464,9 @@ public final class DisplayMenuRuntime implements Listener, AutoCloseable {
      * @param requested next page index
      */
     private void page(MenuSession session, int requested) {
+        Grid grid = session.definition.grid();
+        if (grid == null || grid.window(session.entries.size(), requested).page() == session.frame.page().page()) return;
         DisplayFrame frame = DisplayFrame.compile(session.viewer, session.definition, session.entries, requested);
-        if (frame.page().page() == session.frame.page().page()) return;
         session.sceneSession.backend.hover(null);
         session.hovered = null;
         session.sceneSession.backend.render(frame);

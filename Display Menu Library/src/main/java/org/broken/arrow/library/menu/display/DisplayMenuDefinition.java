@@ -1,6 +1,7 @@
 package org.broken.arrow.library.menu.display;
 
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
+import org.broken.arrow.library.menu.core.PageWindow;
 import org.bukkit.Material;
 import org.bukkit.entity.ItemDisplay;
 import org.bukkit.entity.TextDisplay;
@@ -210,7 +211,7 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
     }
 
     /** An immutable component definition. Block data is retained as a canonical string. */
-    public record Node(String id, Kind kind, Rect bounds, int layer, String permission, String blockData,
+    public record Node(String id, Kind kind, Rect bounds, int layer, List<String> permissions, String interactionPermission, String blockData,
                        String hoverBlockData, String disabledBlockData, double thickness, TextStyle text,
                        ItemStyle item, Action action) {
         /**
@@ -219,7 +220,8 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
          * @param kind component type
          * @param bounds logical rectangle
          * @param layer depth order
-         * @param permission required permission, or empty
+         * @param permissions inherited and local visibility permissions, all required
+         * @param interactionPermission additional permission needed to execute the action, or empty
          * @param blockData canonical block state, or empty
          * @param hoverBlockData hovered block state, or empty
          * @param disabledBlockData disabled block state, or empty
@@ -229,12 +231,13 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
          * @param action action descriptor
          */
         public Node {
-            if (id == null || !id.matches("[A-Za-z0-9_-]+") || layer < 0 || layer > 63
+            if (id == null || !id.matches("[A-Za-z0-9_-]{1,64}(/[A-Za-z0-9_-]{1,64}){0,16}") || layer < 0 || layer > 63
                     || !Double.isFinite(thickness) || thickness <= 0 || thickness > .25)
                 throw new IllegalArgumentException("Invalid component ID, layer or thickness: " + id);
             Objects.requireNonNull(kind);
             Objects.requireNonNull(bounds);
-            Objects.requireNonNull(permission);
+            permissions = List.copyOf(permissions);
+            Objects.requireNonNull(interactionPermission);
             Objects.requireNonNull(blockData);
             Objects.requireNonNull(hoverBlockData);
             Objects.requireNonNull(disabledBlockData);
@@ -243,25 +246,30 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
                 throw new IllegalArgumentException("Missing block data: " + id);
             if ((kind == Kind.LABEL || kind == Kind.BUTTON) != (text != null)) throw new IllegalArgumentException("Invalid text component: " + id);
             if ((kind == Kind.ITEM) != (item != null)) throw new IllegalArgumentException("Invalid item component: " + id);
-            if (kind != Kind.BUTTON && action.type() != ActionType.NONE) throw new IllegalArgumentException("Only buttons accept actions: " + id);
+            if (kind != Kind.BUTTON && (action.type() != ActionType.NONE || !interactionPermission.isEmpty())) throw new IllegalArgumentException("Only buttons accept actions: " + id);
         }
 
         /** @return maximum number of primitives used by this node */
         public int primitiveCount() { return kind == Kind.BUTTON ? 2 : 1; }
     }
 
-    /** A single paged, virtualized grid with a reusable cell template. */
-    public record Grid(Rect bounds, int columns, int rows, double gap, List<Node> template) {
+    /** Grid navigation mode, with row-major or column-major traversal for sliding windows. */
+    public enum GridNavigation { PAGED, SCROLL_ROWS, SCROLL_COLUMNS }
+
+    /** A single virtualized grid with a reusable cell template and bounded navigation. */
+    public record Grid(Rect bounds, int columns, int rows, double gap, GridNavigation navigation, List<Node> template) {
         /**
          * Validates the reusable cell template against actual cell dimensions.
          * @param bounds grid bounds
          * @param columns column count
          * @param rows row count
          * @param gap logical spacing
+         * @param navigation paging or sliding viewport strategy
          * @param template cell-local component definitions
          */
         public Grid {
             Objects.requireNonNull(bounds);
+            Objects.requireNonNull(navigation);
             template = List.copyOf(template);
             if (columns < 1 || rows < 1 || (long) columns * rows > 256 || !Double.isFinite(gap) || gap < 0 || template.isEmpty())
                 throw new IllegalArgumentException("Invalid grid settings");
@@ -271,7 +279,34 @@ public record DisplayMenuDefinition(String id, boolean enabled, String permissio
             validateNodes(template, width, height);
         }
 
-        /** @return number of entries per page */
+        /**
+         * Resolves the visible window without instantiating offscreen components.
+         * @param size total entries
+         * @param requested requested zero-based navigation position
+         * @return clamped page or scroll window
+         */
+        public PageWindow window(int size, int requested) {
+            int stride = switch (navigation) {
+                case PAGED -> pageSize();
+                case SCROLL_ROWS -> columns;
+                case SCROLL_COLUMNS -> rows;
+            };
+            return PageWindow.sliding(size, pageSize(), stride, requested);
+        }
+
+        /**
+         * @param slot zero-based entry in the visible window
+         * @return column within the grid
+         */
+        public int column(int slot) { return navigation == GridNavigation.SCROLL_COLUMNS ? slot / rows : slot % columns; }
+
+        /**
+         * @param slot zero-based entry in the visible window
+         * @return row within the grid
+         */
+        public int row(int slot) { return navigation == GridNavigation.SCROLL_COLUMNS ? slot % rows : slot / columns; }
+
+        /** @return number of entries in the visible window */
         public int pageSize() { return columns * rows; }
         /** @return logical cell width */
         public double cellWidth() { return (bounds.width() - gap * (columns - 1)) / columns; }

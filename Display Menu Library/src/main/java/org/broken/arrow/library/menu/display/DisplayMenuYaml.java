@@ -1,6 +1,8 @@
 package org.broken.arrow.library.menu.display;
 
 import org.broken.arrow.library.menu.core.CanvasGeometry.Rect;
+import org.broken.arrow.library.menu.core.LayoutTree.*;
+import org.broken.arrow.library.menu.display.DisplayComponentTree.Style;
 import org.broken.arrow.library.menu.display.DisplayMenuDefinition.*;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
@@ -56,12 +58,20 @@ public final class DisplayMenuYaml {
         Input input = new Input(enumeration(i, "Select", Select.class, Select.LEFT_CLICK),
                 enumeration(i, "Close", Close.class, Close.SWAP_HAND), integer(i, "Click_Cooldown", 4),
                 number(i, "Max_Movement", .35), bool(i, "Close_On_Damage", true));
-        List<Node> nodes = nodes(section(root, "Components"));
+        List<Node> nodes = tree(section(root, "Components")).compile(canvas.logicalWidth(), canvas.logicalHeight());
         Grid grid = null;
         if (root.contains("Grid")) {
             ConfigurationSection g = section(root, "Grid");
-            keys(g, "X", "Y", "Width", "Height", "Columns", "Rows", "Gap", "Template");
-            grid = new Grid(rect(g), integer(g, "Columns", 1), integer(g, "Rows", 1), number(g, "Gap", 0), nodes(section(g, "Template")));
+            keys(g, "X", "Y", "Width", "Height", "Columns", "Rows", "Gap", "Navigation", "Template");
+            Rect bounds = rect(g);
+            int columns = integer(g, "Columns", 1), rows = integer(g, "Rows", 1);
+            double gap = number(g, "Gap", 0);
+            if (columns < 1 || rows < 1 || (long) columns * rows > 256 || gap < 0)
+                throw invalid(g, "Columns/Rows/Gap", "invalid grid dimensions");
+            double cellWidth = (bounds.width() - gap * (columns - 1)) / columns;
+            double cellHeight = (bounds.height() - gap * (rows - 1)) / rows;
+            grid = new Grid(bounds, columns, rows, gap,
+                    enumeration(g, "Navigation", GridNavigation.class, GridNavigation.PAGED), tree(section(g, "Template")).compile(cellWidth, cellHeight));
         }
         DisplayCameraDefinition camera = camera(root);
         boolean logOpenResult = false;
@@ -133,50 +143,114 @@ public final class DisplayMenuYaml {
     }
 
     /**
-     * Compiles a flat set of components in declaration order.
+     * Parses a bounded immutable component tree; no layout is evaluated on player ticks.
      * @param parent component section
-     * @return validated enabled nodes
+     * @return declarative tree rooted in absolute canvas coordinates
      */
-    private static List<Node> nodes(ConfigurationSection parent) {
-        if (parent.getKeys(false).size() > 256) throw new IllegalArgumentException("Too many components: " + parent.getCurrentPath());
-        List<Node> result = new ArrayList<>();
+    private static DisplayComponentTree tree(ConfigurationSection parent) {
+        return new DisplayComponentTree(Layout.absolute(), elements(parent, 0, new int[1]));
+    }
+
+    /**
+     * Recursively parses containers and leaves with the same placement contract.
+     * @param parent component section
+     * @param depth current nesting depth
+     * @param count shared element counter
+     * @return immutable enabled elements
+     */
+    private static List<Element<Style>> elements(ConfigurationSection parent, int depth, int[] count) {
+        int size = parent.getKeys(false).size();
+        if (depth > 16 || size > 256 || size > 1024 - count[0])
+            throw new IllegalArgumentException("Component tree limit exceeded: " + parent.getCurrentPath());
+        count[0] += size;
+        List<Element<Style>> result = new ArrayList<>();
         for (String id : parent.getKeys(false)) {
             ConfigurationSection n = section(parent, id);
-            keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value");
+            String type = string(n, "Type", "");
+            boolean area = type.equalsIgnoreCase("AREA");
+            if (area) keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Permission", "Layout", "Components");
+            else keys(n, "Enabled", "Type", "X", "Y", "Width", "Height", "Layer", "Permission", "Interaction_Permission", "Block", "Hover_Block", "Disabled_Block", "Thickness", "Text", "Item", "Action_Type", "Action_Key", "Value");
             if (!bool(n, "Enabled", true)) continue;
-            Kind kind = enumeration(n, "Type", Kind.class, null);
-            TextStyle text = null;
-            if (kind == Kind.LABEL || kind == Kind.BUTTON) {
-                ConfigurationSection t = section(n, "Text");
-                keys(t, "Lines", "Scale", "Line_Width", "Background", "Opacity", "Shadow", "See_Through", "Alignment", "Offset_Y");
-                Object rawLines = t.get("Lines");
-                if (!(rawLines instanceof List<?> lines) || lines.stream().anyMatch(line -> !(line instanceof String))) throw invalid(t, "Lines", "expected list of strings");
-                text = new TextStyle(String.join("\n", t.getStringList("Lines")), (float) number(t, "Scale", 2),
-                        integer(t, "Line_Width", 200), color(t, "Background", "#00000000"), integer(t, "Opacity", 255),
-                        bool(t, "Shadow", true), bool(t, "See_Through", false),
-                        enumeration(t, "Alignment", TextDisplay.TextAlignment.class, TextDisplay.TextAlignment.CENTER), number(t, "Offset_Y", 0));
-            } else if (n.contains("Text")) throw invalid(n, "Text", "not supported for this component");
-            ItemStyle item = null;
-            if (kind == Kind.ITEM) {
-                ConfigurationSection v = section(n, "Item");
-                keys(v, "Material", "From_Entry", "Transform", "Scale", "Yaw", "Pitch", "Roll");
-                Material material = Material.matchMaterial(string(v, "Material", "CHEST"));
-                item = new ItemStyle(material, bool(v, "From_Entry", false),
-                        enumeration(v, "Transform", ItemDisplay.ItemDisplayTransform.class, ItemDisplay.ItemDisplayTransform.FIXED),
-                        number(v, "Scale", .8), number(v, "Yaw", 0), number(v, "Pitch", 0), number(v, "Roll", 0));
-            } else if (n.contains("Item")) throw invalid(n, "Item", "not supported for this component");
-            String block = block(n, "Block", kind == Kind.BUTTON ? "minecraft:gray_concrete" : "");
-            String hover = block(n, "Hover_Block", "");
-            String disabled = block(n, "Disabled_Block", "");
-            if ((kind == Kind.LABEL || kind == Kind.ITEM) && (!block.isBlank() || !hover.isBlank() || !disabled.isBlank()))
-                throw invalid(n, "Block", "not supported for this component");
-            if (kind != Kind.BUTTON && (!hover.isBlank() || !disabled.isBlank())) throw invalid(n, "Hover_Block", "only buttons have states");
-            Action action = new Action(enumeration(n, "Action_Type", ActionType.class, ActionType.NONE),
-                    string(n, "Action_Key", ""), string(n, "Value", ""));
-            result.add(new Node(id, kind, rect(n), integer(n, "Layer", 1), string(n, "Permission", ""),
-                    block, hover, disabled, number(n, "Thickness", .003), text, item, action));
+            Box box = new Box(length(n, "X", new Length(0, false)), length(n, "Y", new Length(0, false)),
+                    length(n, "Width", null), length(n, "Height", null));
+            String permission = string(n, "Permission", "");
+            if (area) {
+                Layout layout = n.contains("Layout") ? layout(section(n, "Layout")) : Layout.absolute();
+                result.add(new Element<>(id, box, permission, layout, elements(section(n, "Components"), depth + 1, count), null));
+            } else {
+                Kind kind = enumeration(n, "Type", Kind.class, null);
+                result.add(new Element<>(id, box, permission, null, List.of(), style(n, kind)));
+            }
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * Compiles the layout policy for one non-rendering area.
+     * @param n layout settings
+     * @return immutable layout policy
+     */
+    private static Layout layout(ConfigurationSection n) {
+        keys(n, "Type", "Padding", "Gap", "Columns", "Alignment");
+        return new Layout(enumeration(n, "Type", Mode.class, Mode.ABSOLUTE), number(n, "Padding", 0),
+                number(n, "Gap", 0), integer(n, "Columns", 1), enumeration(n, "Alignment", Alignment.class, Alignment.START));
+    }
+
+    /**
+     * Reads a logical dimension or a quoted percentage, rejecting other strings.
+     * @param n source section
+     * @param key property name
+     * @param fallback optional default, or null when required
+     * @return validated length
+     */
+    private static Length length(ConfigurationSection n, String key, Length fallback) {
+        Object raw = n.get(key);
+        if (raw == null && fallback != null) return fallback;
+        try {
+            if (raw instanceof Number number) return new Length(number.doubleValue(), false);
+            if (raw instanceof String text && text.matches("[0-9]+(\\.[0-9]+)?%"))
+                return new Length(Double.parseDouble(text.substring(0, text.length() - 1)), true);
+        } catch (IllegalArgumentException ex) { throw invalid(n, key, "invalid layout length"); }
+        throw invalid(n, key, "expected logical number or percentage");
+    }
+
+    /**
+     * Parses render and action properties independently of layout placement.
+     * @param n component section
+     * @param kind leaf type
+     * @return immutable leaf style
+     */
+    private static Style style(ConfigurationSection n, Kind kind) {
+        TextStyle text = null;
+        if (kind == Kind.LABEL || kind == Kind.BUTTON) {
+            ConfigurationSection t = section(n, "Text");
+            keys(t, "Lines", "Scale", "Line_Width", "Background", "Opacity", "Shadow", "See_Through", "Alignment", "Offset_Y");
+            Object rawLines = t.get("Lines");
+            if (!(rawLines instanceof List<?> lines) || lines.stream().anyMatch(line -> !(line instanceof String))) throw invalid(t, "Lines", "expected list of strings");
+            text = new TextStyle(String.join("\n", t.getStringList("Lines")), (float) number(t, "Scale", 2),
+                    integer(t, "Line_Width", 200), color(t, "Background", "#00000000"), integer(t, "Opacity", 255),
+                    bool(t, "Shadow", true), bool(t, "See_Through", false),
+                    enumeration(t, "Alignment", TextDisplay.TextAlignment.class, TextDisplay.TextAlignment.CENTER), number(t, "Offset_Y", 0));
+        } else if (n.contains("Text")) throw invalid(n, "Text", "not supported for this component");
+        ItemStyle item = null;
+        if (kind == Kind.ITEM) {
+            ConfigurationSection v = section(n, "Item");
+            keys(v, "Material", "From_Entry", "Transform", "Scale", "Yaw", "Pitch", "Roll");
+            Material material = Material.matchMaterial(string(v, "Material", "CHEST"));
+            item = new ItemStyle(material, bool(v, "From_Entry", false),
+                    enumeration(v, "Transform", ItemDisplay.ItemDisplayTransform.class, ItemDisplay.ItemDisplayTransform.FIXED),
+                    number(v, "Scale", .8), number(v, "Yaw", 0), number(v, "Pitch", 0), number(v, "Roll", 0));
+        } else if (n.contains("Item")) throw invalid(n, "Item", "not supported for this component");
+        String block = block(n, "Block", kind == Kind.BUTTON ? "minecraft:gray_concrete" : "");
+        String hover = block(n, "Hover_Block", "");
+        String disabled = block(n, "Disabled_Block", "");
+        if ((kind == Kind.LABEL || kind == Kind.ITEM) && (!block.isBlank() || !hover.isBlank() || !disabled.isBlank()))
+            throw invalid(n, "Block", "not supported for this component");
+        if (kind != Kind.BUTTON && (!hover.isBlank() || !disabled.isBlank())) throw invalid(n, "Hover_Block", "only buttons have states");
+        Action action = new Action(enumeration(n, "Action_Type", ActionType.class, ActionType.NONE),
+                string(n, "Action_Key", ""), string(n, "Value", ""));
+        return new Style(kind, integer(n, "Layer", 1), string(n, "Interaction_Permission", ""),
+                block, hover, disabled, number(n, "Thickness", .003), text, item, action);
     }
 
     /**
